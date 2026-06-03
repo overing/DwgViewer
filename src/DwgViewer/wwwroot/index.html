@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DwgViewer</title>
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+    <section id="upload-section" class="screen">
+        <div class="upload-box">
+            <h1>DWG Viewer</h1>
+            <p class="hint">支援 AutoCAD R14 ~ 2018+(DWG 格式碼 AC1014–AC1032)</p>
+            <input type="file" id="file-input" accept=".dwg">
+            <button id="upload-btn" disabled>上傳</button>
+            <p id="prevalidate-msg" class="error-text" hidden></p>
+        </div>
+    </section>
+
+    <section id="parsing-overlay" class="screen" hidden>
+        <div class="parsing-box">
+            <p>解析中…</p>
+            <div class="progress-track"><div id="progress-fill"></div></div>
+            <p id="phase-text" class="phase-text"></p>
+        </div>
+    </section>
+
+    <section id="canvas-section" class="screen" hidden>
+        <canvas id="canvas"></canvas>
+        <div class="toolbar">
+            <button id="back-btn">← 重新上傳</button>
+            <span id="entity-count" class="entity-count"></span>
+        </div>
+    </section>
+
+    <section id="error-section" class="screen" hidden>
+        <div class="error-box">
+            <h2>解析失敗</h2>
+            <p id="error-message"></p>
+            <p id="error-detail" class="error-detail"></p>
+            <button id="retry-btn">重試</button>
+        </div>
+    </section>
+
+    <script type="module" src="/js/main.js"></script>
+</body>
+</html>

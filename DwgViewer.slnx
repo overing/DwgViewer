@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DwgViewer/DwgViewer.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DwgViewer.Tests/DwgViewer.Tests.csproj" />
+  </Folder>
+</Solution>

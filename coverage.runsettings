@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RunSettings>
+  <DataCollectionRunSettings>
+    <DataCollectors>
+      <DataCollector friendlyName="Code Coverage" uri="datacollector://Microsoft/CodeCoverage/2.0">
+        <Configuration>
+          <CodeCoverage>
+            <ModulePaths>
+              <!-- [\\/] 同時相容 Windows (本地) 與 Linux (CI) 的路徑分隔符 -->
+              <Include><ModulePath>.*[\\/]DwgViewer(\.[^\\/]+)?\.dll$</ModulePath></Include>
+              <Exclude><ModulePath>.*Tests\.dll$</ModulePath></Exclude>
+            </ModulePaths>
+            <Sources>
+              <Exclude>
+                <Source>.*\.g\.cs$</Source>
+                <Source>.*\.generated\.cs$</Source>
+                <Source>.*GeneratedCode.*</Source>
+                <!-- 進入點內部鮮少邏輯多為橋接框架用程式碼故從覆蓋率統計中移除; 有需要逕行調整 -->
+                <Source>.*Program\.cs$</Source>
+              </Exclude>
+            </Sources>
+          </CodeCoverage>
+        </Configuration>
+      </DataCollector>
+    </DataCollectors>
+  </DataCollectionRunSettings>
+</RunSettings>

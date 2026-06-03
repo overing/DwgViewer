@@ -1,0 +1,113 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+    height: 100%;
+    width: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", sans-serif;
+    background: #1e1e1e;
+    color: #e0e0e0;
+    overflow: hidden;
+}
+
+.screen {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.screen[hidden] {
+    display: none;
+}
+
+.upload-box, .parsing-box, .error-box {
+    background: #2a2a2a;
+    padding: 32px 40px;
+    border-radius: 8px;
+    min-width: 360px;
+    text-align: center;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+
+.upload-box h1 { margin-bottom: 16px; font-size: 24px; }
+.upload-box .hint { color: #999; font-size: 13px; margin-bottom: 24px; }
+
+input[type="file"] {
+    width: 100%;
+    padding: 8px;
+    margin-bottom: 16px;
+    background: #1e1e1e;
+    border: 1px solid #444;
+    border-radius: 4px;
+    color: #e0e0e0;
+}
+
+button {
+    padding: 10px 24px;
+    background: #0078d4;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+button:disabled { background: #555; cursor: not-allowed; }
+button:hover:not(:disabled) { background: #1088e0; }
+
+.error-text { color: #ff6b6b; margin-top: 12px; font-size: 13px; }
+
+.progress-track {
+    width: 320px;
+    height: 6px;
+    background: #1e1e1e;
+    border-radius: 3px;
+    margin: 16px auto;
+    overflow: hidden;
+}
+
+#progress-fill {
+    width: 0%;
+    height: 100%;
+    background: #0078d4;
+    transition: width 0.2s;
+}
+
+.phase-text { color: #999; font-size: 13px; }
+
+#canvas-section { display: block; }
+#canvas-section[hidden] { display: none; }
+
+#canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #1e1e1e;
+    cursor: grab;
+}
+
+#canvas:active { cursor: grabbing; }
+
+.toolbar {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    background: rgba(42, 42, 42, 0.9);
+    padding: 8px 12px;
+    border-radius: 6px;
+}
+
+.toolbar button {
+    padding: 6px 12px;
+    font-size: 13px;
+}
+
+.entity-count { color: #999; font-size: 12px; }
+
+.error-box h2 { color: #ff6b6b; margin-bottom: 12px; }
+.error-box p { margin-bottom: 16px; }
+.error-detail { color: #999; font-size: 12px; }
