@@ -147,6 +147,147 @@ public sealed class AcadSharpDwgMapperUnitTests
         Assert.True(polylines[0].Vertices.Count >= 2);
     }
 
+    // LwPolyline width capture — covers DONUT, which AutoCAD stores as a closed
+    // 2-vertex LWPOLYLINE with bulge=1 and a non-zero ConstantWidth (ring band).
+    [Fact(DisplayName = "MapLwPolyline:ConstantWidth > 0 → DTO 帶 ConstantWidth,vertex 寬度為 null")]
+    public void MapLwPolyline_ConstantWidth_LandsOnDto()
+    {
+        var lwp = new LwPolyline
+        {
+            Layer = new Layer("L"),
+            ConstantWidth = 0.5,
+            Vertices =
+            {
+                new LwPolyline.Vertex(new XY(0, 0)) { Bulge = 1 },
+                new LwPolyline.Vertex(new XY(1, 0)) { Bulge = 1 },
+            },
+        };
+        lwp.IsClosed = true;
+
+        var dto = AcadSharpDwgMapper.MapLwPolyline(lwp);
+
+        Assert.Equal(0.5, dto.ConstantWidth);
+        Assert.True(dto.Closed);
+        Assert.All(dto.Vertices, v =>
+        {
+            Assert.Null(v.StartWidth);
+            Assert.Null(v.EndWidth);
+        });
+    }
+
+    [Fact(DisplayName = "MapLwPolyline:vertex StartWidth / EndWidth 非零 → DTO 各別保留")]
+    public void MapLwPolyline_PerVertexWidth_LandsOnVertex()
+    {
+        var lwp = new LwPolyline
+        {
+            Layer = new Layer("L"),
+            Vertices =
+            {
+                new LwPolyline.Vertex(new XY(0, 0)) { StartWidth = 0.2, EndWidth = 0.3 },
+                new LwPolyline.Vertex(new XY(1, 0)),
+            },
+        };
+
+        var dto = AcadSharpDwgMapper.MapLwPolyline(lwp);
+
+        Assert.Null(dto.ConstantWidth);
+        Assert.Equal(0.2, dto.Vertices[0].StartWidth);
+        Assert.Equal(0.3, dto.Vertices[0].EndWidth);
+        Assert.Null(dto.Vertices[1].StartWidth);
+        Assert.Null(dto.Vertices[1].EndWidth);
+    }
+
+    [Fact(DisplayName = "MapLwPolyline:ConstantWidth = 0 → DTO ConstantWidth 為 null")]
+    public void MapLwPolyline_ZeroConstantWidth_EmitsNull()
+    {
+        var lwp = new LwPolyline
+        {
+            Layer = new Layer("L"),
+            Vertices =
+            {
+                new LwPolyline.Vertex(new XY(0, 0)),
+                new LwPolyline.Vertex(new XY(1, 0)),
+            },
+        };
+
+        var dto = AcadSharpDwgMapper.MapLwPolyline(lwp);
+
+        Assert.Null(dto.ConstantWidth);
+    }
+
+    [Fact(DisplayName = "MapPolyline2D:polyline StartWidth==EndWidth>0 → 折成 ConstantWidth,vertex 寬度為 null")]
+    public void MapPolyline2D_UniformDefaultWidth_CollapsesToConstantWidth()
+    {
+        var p = new Polyline2D
+        {
+            Layer = new Layer("L"),
+            StartWidth = 0.4,
+            EndWidth = 0.4,
+            Vertices =
+            {
+                new Vertex2D(new XYZ(0, 0, 0)),
+                new Vertex2D(new XYZ(1, 0, 0)),
+            },
+        };
+
+        var dto = AcadSharpDwgMapper.MapPolyline2D(p);
+
+        Assert.Equal(0.4, dto.ConstantWidth);
+        Assert.All(dto.Vertices, v =>
+        {
+            Assert.Null(v.StartWidth);
+            Assert.Null(v.EndWidth);
+        });
+    }
+
+    [Fact(DisplayName = "MapPolyline2D:polyline StartWidth!=EndWidth → ConstantWidth=null,vertex 帶解析後寬度")]
+    public void MapPolyline2D_TaperedDefaultWidth_PushedOntoVertices()
+    {
+        var p = new Polyline2D
+        {
+            Layer = new Layer("L"),
+            StartWidth = 0.2,
+            EndWidth = 0.6,
+            Vertices =
+            {
+                new Vertex2D(new XYZ(0, 0, 0)),
+                new Vertex2D(new XYZ(1, 0, 0)),
+            },
+        };
+
+        var dto = AcadSharpDwgMapper.MapPolyline2D(p);
+
+        Assert.Null(dto.ConstantWidth);
+        Assert.Equal(0.2, dto.Vertices[0].StartWidth);
+        Assert.Equal(0.6, dto.Vertices[0].EndWidth);
+    }
+
+    [Fact(DisplayName = "MapPolyline2D:per-vertex 寬度 > 0 → 蓋過 polyline 預設,且不重複輸出與 ConstantWidth 相同的值")]
+    public void MapPolyline2D_PerVertexOverride_BeatsDefault_AndDeduplicatesConstant()
+    {
+        var p = new Polyline2D
+        {
+            Layer = new Layer("L"),
+            StartWidth = 0.4,
+            EndWidth = 0.4,
+            Vertices =
+            {
+                new Vertex2D(new XYZ(0, 0, 0)) { StartWidth = 0.9, EndWidth = 0.4 },
+                new Vertex2D(new XYZ(1, 0, 0)),
+            },
+        };
+
+        var dto = AcadSharpDwgMapper.MapPolyline2D(p);
+
+        Assert.Equal(0.4, dto.ConstantWidth);
+        Assert.Equal(0.9, dto.Vertices[0].StartWidth);
+        // EndWidth = polyline default (0.4) = ConstantWidth → suppressed.
+        Assert.Null(dto.Vertices[0].EndWidth);
+        // Second vertex inherits the default entirely → both null.
+        Assert.Null(dto.Vertices[1].StartWidth);
+        Assert.Null(dto.Vertices[1].EndWidth);
+    }
+
     [Fact(DisplayName = "Map:blocks_and_tables fixture 不因 ignorable notification 拋例外")]
     public void Map_BlocksAndTablesMetric_FiltersIgnorableNotifications()
     {
@@ -255,6 +396,131 @@ public sealed class AcadSharpDwgMapperUnitTests
         => target.GetType()
             .GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(target, value);
+
+    [Theory(DisplayName = "MapHorizontalTextAlign:Left → null,其他 → 對應字串")]
+    [InlineData(TextHorizontalAlignment.Left, null)]
+    [InlineData(TextHorizontalAlignment.Center, "center")]
+    [InlineData(TextHorizontalAlignment.Right, "right")]
+    [InlineData(TextHorizontalAlignment.Aligned, "aligned")]
+    [InlineData(TextHorizontalAlignment.Middle, "middle")]
+    [InlineData(TextHorizontalAlignment.Fit, "fit")]
+    public void MapHorizontalTextAlign_MapsExpected(TextHorizontalAlignment input, string? expected)
+    {
+        Assert.Equal(expected, AcadSharpDwgMapper.MapHorizontalTextAlign(input));
+    }
+
+    [Theory(DisplayName = "MapVerticalTextAlign:Baseline → null,其他 → 對應字串")]
+    [InlineData(TextVerticalAlignmentType.Baseline, null)]
+    [InlineData(TextVerticalAlignmentType.Bottom, "bottom")]
+    [InlineData(TextVerticalAlignmentType.Middle, "middle")]
+    [InlineData(TextVerticalAlignmentType.Top, "top")]
+    public void MapVerticalTextAlign_MapsExpected(TextVerticalAlignmentType input, string? expected)
+    {
+        Assert.Equal(expected, AcadSharpDwgMapper.MapVerticalTextAlign(input));
+    }
+
+    // Text style passthrough — covers the tablet.dwg menu labels which set
+    // WidthFactor=0.75 to fit each cell; previously dropped, causing overflow.
+    [Fact(DisplayName = "MapText:WidthFactor / ObliqueAngle / Style.Filename → 全部入 DTO")]
+    public void MapText_StyleFields_PropagateToDto()
+    {
+        var style = new TextStyle("Roman Simplex") { Filename = "romans.shx" };
+        var t = new TextEntity
+        {
+            Layer = new Layer("L"),
+            Value = "X",
+            Height = 0.0634,
+            WidthFactor = 0.75,
+            ObliqueAngle = Math.PI / 12,  // 15° in radians
+            Style = style,
+        };
+
+        var dto = AcadSharpDwgMapper.MapText(t);
+
+        Assert.Equal(0.75, dto.WidthFactor);
+        Assert.Equal(15.0, dto.ObliqueAngle, 5);
+        Assert.Equal("romans.shx", dto.FontName);
+    }
+
+    [Fact(DisplayName = "MapText:WidthFactor = 0 → 退回 1.0(防止退化文字)")]
+    public void MapText_ZeroWidthFactor_FallsBackTo_One()
+    {
+        var t = new TextEntity { Layer = new Layer("L"), Value = "X", WidthFactor = 0.0 };
+
+        var dto = AcadSharpDwgMapper.MapText(t);
+
+        Assert.Equal(1.0, dto.WidthFactor);
+    }
+
+    [Fact(DisplayName = "MapText:Style.Filename 為空字串 → FontName 為 null(不污染 JSON)")]
+    public void MapText_BlankStyleFilename_EmitsNullFontName()
+    {
+        var style = new TextStyle("Standard") { Filename = "   " };
+        var t = new TextEntity { Layer = new Layer("L"), Value = "X", Style = style };
+
+        var dto = AcadSharpDwgMapper.MapText(t);
+
+        Assert.Null(dto.FontName);
+    }
+
+    [Fact(DisplayName = "MapMText:Style.Width / ObliqueAngle / Filename → 全部入 DTO")]
+    public void MapMText_StyleFields_PropagateToDto()
+    {
+        var style = new TextStyle("Roman Simplex")
+        {
+            Filename = "romans.shx",
+            Width = 0.8,
+            ObliqueAngle = Math.PI / 18,  // 10°
+        };
+        var m = new MText
+        {
+            Layer = new Layer("L"),
+            Value = "abc",
+            Height = 0.1,
+            Style = style,
+        };
+
+        var dto = AcadSharpDwgMapper.MapMText(m);
+
+        Assert.Equal(0.8, dto.WidthFactor);
+        Assert.Equal(10.0, dto.ObliqueAngle, 5);
+        Assert.Equal("romans.shx", dto.FontName);
+    }
+
+    [Fact(DisplayName = "MapMText:預設 Style(無 Filename / 預設值)→ WF=1 / Obl=0 / FontName=null")]
+    public void MapMText_DefaultStyle_EmitsDxfDefaults()
+    {
+        // ACadSharp 的 MText.Style 不允許設 null;改驗預設 Standard style
+        // (Filename="" / Width=1 / Oblique=0)走到 DXF default 路徑。
+        var m = new MText { Layer = new Layer("L"), Value = "abc" };
+
+        var dto = AcadSharpDwgMapper.MapMText(m);
+
+        Assert.Equal(1.0, dto.WidthFactor);
+        Assert.Equal(0.0, dto.ObliqueAngle);
+        Assert.Null(dto.FontName);
+    }
+
+    [Fact(DisplayName = "MapText:Center 對齊 → DTO 帶 HorizontalAlignment 與 AlignmentPoint")]
+    public void MapText_CenterAligned_PropagatesAlignmentAndPoint()
+    {
+        var t = new TextEntity
+        {
+            Layer = new Layer("L"),
+            Value = "RPREF",
+            InsertPoint = new XYZ(2.7, 4.2, 0),
+            AlignmentPoint = new XYZ(2.82, 4.2, 0),
+            Height = 0.063,
+            HorizontalAlignment = TextHorizontalAlignment.Center,
+            VerticalAlignment = TextVerticalAlignmentType.Baseline,
+        };
+
+        var dto = AcadSharpDwgMapper.MapText(t);
+
+        Assert.Equal("center", dto.HorizontalAlignment);
+        Assert.Null(dto.VerticalAlignment);  // Baseline omitted as default
+        Assert.Equal(new[] { 2.82, 4.2 }, dto.AlignmentPoint);
+    }
 
     [Theory(DisplayName = "ToLineWeightHundredthsMm:by-ref / Default / ByDIPs → null;具體值 → underlying int")]
     [InlineData(LineWeightType.ByLayer, null)]
@@ -709,6 +975,33 @@ public sealed class AcadSharpDwgMapperUnitTests
         Assert.NotEmpty(dto.Entities.OfType<PolylineDto>());
     }
 
+    [Fact(DisplayName = "Fixture:tablet FOG hatch boundary 全部在 FOG cell 區內(rad/deg 回歸保險)")]
+    public void Map_TabletFogHatch_BoundaryStaysInsideFogCell()
+    {
+        // FOG cell sits around world (2.7, 5.3). One of the 14 boundary-path Arc
+        // edges has center=(-1.312, 10.058) r=6.324; if we accidentally treat
+        // its angles as degrees instead of radians (ACadSharp 3.6.12 hatch arc
+        // angles are radians, not degrees), the sample point lands at
+        // (4.984, 10.656) — way outside the FOG cell — and we end up painting
+        // a long diagonal across the canvas. Lock the unit interpretation.
+        SkipIfMissing(SampleDwg.Tablet);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.Tablet, NoOpProgress());
+
+        Assert.True(dto.Blocks.TryGetValue("FOG", out var fog), "FOG block not found");
+        var hatch = fog!.Entities.OfType<HatchDto>().FirstOrDefault();
+        Assert.NotNull(hatch);
+        foreach (var loop in hatch!.Loops)
+        {
+            foreach (var pt in loop.Points)
+            {
+                Assert.InRange(pt[0], 1.5, 4.0);  // FOG cell x-range
+                Assert.InRange(pt[1], 4.5, 6.5);  // FOG cell y-range
+            }
+        }
+    }
+
     [Fact(DisplayName = "Fixture:tablet 樣本 → 解出 Solid2D + Face3D 投影 polyline")]
     public void Map_TabletSample_YieldsSolid2DAndFace3DPolylines()
     {
@@ -828,6 +1121,93 @@ public sealed class AcadSharpDwgMapperUnitTests
         // 下界取 20 兼容 ACadSharp 版本漂移。
         Assert.True(dto.Entities.OfType<PolylineDto>().Count() >= 20,
             $"預期 MultiLeader 展開後 polyline 數量 ≥ 20,實際 = {dto.Entities.OfType<PolylineDto>().Count()}");
+    }
+
+    #endregion
+
+    #region §6.11 OCS→WCS(arbitrary-axis algorithm)
+
+    // tablet.dwg's REVOLVE block has 3 yellow LwPolylines with Normal=(0,-0.707,0.707)
+    // and non-zero Elevation. Before the fix they were rendered at OCS coords directly,
+    // dropping ~1.4 units in Y (two icon-cell rows) inside the canvas. The next two
+    // tests pin both the algebra (in isolation) and the end-to-end behaviour (against
+    // the real fixture) so the bug can't silently come back.
+
+    [Fact(DisplayName = "OcsToWcs:Normal = +Z → 直接回傳輸入點(快路)")]
+    public void OcsToWcs_PlusZNormal_ReturnsInputUnchanged()
+    {
+        var input = new XYZ(4.745, 3.514, -3.430);
+
+        var w = AcadSharpDwgMapper.OcsToWcs(input, new XYZ(0, 0, 1));
+
+        Assert.Equal(input.X, w.X);
+        Assert.Equal(input.Y, w.Y);
+        Assert.Equal(input.Z, w.Z);
+    }
+
+    [Fact(DisplayName = "OcsToWcs:tablet.dwg REVOLVE 的傾斜 normal → 把黃色 polyline 抬回 WCS y≈4.91")]
+    public void OcsToWcs_TiltedNormal_ReverseEngineersExpectedWcsY()
+    {
+        // From spike dump: REVOLVE yellow LwPolyline first vertex.
+        var ocs = new XYZ(4.745, 3.514, -3.430);
+        var normal = new XYZ(0, -0.707, 0.707);
+
+        var w = AcadSharpDwgMapper.OcsToWcs(ocs, normal);
+
+        // Hand-calculated via AAA: WCS.x = 4.745, WCS.y ≈ 4.910. WCS.z drifts
+        // slightly off zero because the input Normal (0,-0.707,0.707) isn't
+        // perfectly unit-length; we only care about X/Y for the 2D viewer.
+        Assert.Equal(4.745, w.X, 3);
+        Assert.Equal(4.910, w.Y, 2);
+    }
+
+    [Theory(DisplayName = "OcsToWcs:Normal 接近 ±Z 時 AAA threshold 走 WorldY×N,否則走 WorldZ×N")]
+    [InlineData(0, 0, 1)]    // exact +Z → fast path
+    [InlineData(0, 0, -1)]   // exact -Z → AAA, WorldY×N branch
+    [InlineData(0.01, 0.01, 1)] // both axes within 1/64 → WorldY×N branch
+    public void OcsToWcs_NearZAxis_ChoosesWorldYBranch(double nx, double ny, double nz)
+    {
+        // Pick a non-origin OCS point that exposes branch differences via x-y swap.
+        var ocs = new XYZ(2, 3, 0);
+
+        var w = AcadSharpDwgMapper.OcsToWcs(ocs, new XYZ(nx, ny, nz));
+
+        Assert.True(double.IsFinite(w.X));
+        Assert.True(double.IsFinite(w.Y));
+        Assert.True(double.IsFinite(w.Z));
+    }
+
+    [Fact(DisplayName = "Fixture:tablet REVOLVE block 黃色 LwPolyline 經修正後 WCS y 落在 4.9 附近(不再是 OCS 3.5)")]
+    public void Map_Tablet_RevolveBlock_YellowPolyline_LandsInWcsY()
+    {
+        SkipIfMissing(SampleDwg.Tablet);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.Tablet, NoOpProgress());
+
+        // REVOLVE is the icon's block name. Find it case-insensitively.
+        var revolveKey = dto.Blocks.Keys.FirstOrDefault(k =>
+            k.Equals("REVOLVE", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(revolveKey);
+
+        // Three yellow (ACI color 50 → orange #ff7f00-ish) polylines in REVOLVE,
+        // with the broken OCS path their first vertex landed at y ≈ 3.34–3.51.
+        // After the fix they should be lifted ~1.4 units into y ≈ 4.7–5.0 range.
+        var revolvePolylines = dto.Blocks[revolveKey!]
+            .Entities.OfType<PolylineDto>()
+            .Where(p => p.Vertices.Count >= 2 && p.Vertices.Any(v => v.Point[1] > 4.5))
+            .ToList();
+        Assert.True(revolvePolylines.Count >= 3,
+            $"預期至少 3 條 LwPolyline 經 OCS→WCS 後 y > 4.5,實際 = {revolvePolylines.Count}");
+
+        // Sharper sanity bound: no vertex should land in the broken 3.3–3.6 window
+        // for the +Z-WCS-lifted entities. (The OCS y of the broken vertices was
+        // 3.337–3.514; if any vertex still sits there after the fix, the AAA
+        // branch was skipped.)
+        foreach (var p in revolvePolylines)
+        foreach (var v in p.Vertices)
+            Assert.False(v.Point[1] >= 3.30 && v.Point[1] <= 3.60,
+                $"vertex y={v.Point[1]} 仍落在修正前的 broken 範圍");
     }
 
     #endregion

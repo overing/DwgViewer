@@ -385,29 +385,63 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         End = XyToArray(l.EndPoint),
     };
 
-    private static PolylineDto MapLwPolyline(LwPolyline lwp) => new()
+    internal static PolylineDto MapLwPolyline(LwPolyline lwp) => new()
     {
         Layer = lwp.Layer.Name,
         Color = ToHexColor(lwp.Color),
         Closed = lwp.IsClosed,
+        ConstantWidth = NullIfZero(lwp.ConstantWidth),
         Vertices = lwp.Vertices
             .Select(v => new PolylineVertexDto(
-                XyToArray(v.Location),
-                v.Bulge == 0 ? null : v.Bulge))
+                OcsXyToWcsXy(v.Location, lwp.Elevation, lwp.Normal),
+                v.Bulge == 0 ? null : v.Bulge,
+                NullIfZero(v.StartWidth),
+                NullIfZero(v.EndWidth)))
             .ToList(),
     };
 
-    internal static PolylineDto MapPolyline2D(Polyline2D p) => new()
+    internal static PolylineDto MapPolyline2D(Polyline2D p)
     {
-        Layer = p.Layer.Name,
-        Color = ToHexColor(p.Color),
-        Closed = p.IsClosed,
-        Vertices = p.Vertices
-            .Select(v => new PolylineVertexDto(
-                XyToArray(v.Location),
-                v.Bulge == 0 ? null : v.Bulge))
-            .ToList(),
-    };
+        // Polyline2D has no ConstantWidth in the DXF model; instead it carries
+        // polyline-level StartWidth / EndWidth defaults. The renderer expects a
+        // single ConstantWidth fallback, so we only collapse them when they are
+        // equal and non-zero (the only configuration that maps cleanly to a
+        // constant-band stroke). Tapered defaults are pushed onto the vertices
+        // below so segment widths stay correct.
+        var defaultStart = p.StartWidth;
+        var defaultEnd = p.EndWidth;
+        var constant = defaultStart > 0 && defaultStart == defaultEnd
+            ? defaultStart
+            : (double?)null;
+
+        return new PolylineDto
+        {
+            Layer = p.Layer.Name,
+            Color = ToHexColor(p.Color),
+            Closed = p.IsClosed,
+            ConstantWidth = constant,
+            Vertices = p.Vertices
+                .Select(v => new PolylineVertexDto(
+                    OcsXyToWcsXy(new XY(v.Location.X, v.Location.Y), p.Elevation, p.Normal),
+                    v.Bulge == 0 ? null : v.Bulge,
+                    ResolveVertexWidth(v.StartWidth, defaultStart, constant),
+                    ResolveVertexWidth(v.EndWidth, defaultEnd, constant)))
+                .ToList(),
+        };
+    }
+
+    private static double? NullIfZero(double w) => w > 0 ? w : null;
+
+    // For Polyline2D: prefer the per-vertex override; else fall back to the
+    // polyline-level default. Suppress when the resolved width already matches
+    // the emitted ConstantWidth — saves bytes and keeps the renderer simple.
+    private static double? ResolveVertexWidth(double vertexWidth, double polylineDefault, double? constantWidth)
+    {
+        var w = vertexWidth > 0 ? vertexWidth : polylineDefault;
+        if (w <= 0) return null;
+        if (constantWidth.HasValue && w == constantWidth.Value) return null;
+        return w;
+    }
 
     // 3D Polyline projects Z away. Bulge is preserved in the schema for
     // consistency with the 2D polyline DTO but ACadSharp's Vertex3D bulge is
@@ -441,18 +475,28 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         };
     }
 
-    internal static Solid2DDto MapSolid2D(Solid s) => new()
+    internal static Solid2DDto MapSolid2D(Solid s)
     {
-        Layer = s.Layer.Name,
-        Color = ToHexColor(s.Color),
-        Corners = new[]
+        // Solid corners are stored in OCS — X/Y in entity's plane, Z is the
+        // per-corner elevation along Normal. AAA flattens to WCS X/Y.
+        double[] Corner(XYZ c)
         {
-            XyToArray(s.FirstCorner),
-            XyToArray(s.SecondCorner),
-            XyToArray(s.ThirdCorner),
-            XyToArray(s.FourthCorner),
-        },
-    };
+            var w = OcsToWcs(c, s.Normal);
+            return new[] { w.X, w.Y };
+        }
+        return new Solid2DDto
+        {
+            Layer = s.Layer.Name,
+            Color = ToHexColor(s.Color),
+            Corners = new[]
+            {
+                Corner(s.FirstCorner),
+                Corner(s.SecondCorner),
+                Corner(s.ThirdCorner),
+                Corner(s.FourthCorner),
+            },
+        };
+    }
 
     // 3D FACE — Z dropped, emit as a closed outline polyline so the renderer
     // strokes (not fills). Corner order is 0-1-2-3 in DWG (not bowtie like SOLID).
@@ -482,42 +526,54 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         Color = ToHexColor(h.Color),
         IsSolid = h.IsSolid,
         PatternName = h.Pattern?.Name,
-        Loops = h.Paths.Select(MapHatchLoop).ToList(),
+        Loops = h.Paths.Select(p => MapHatchLoop(p, h.Normal, h.Elevation)).ToList(),
     };
 
     private const int HatchArcSamples = 24;
 
-    internal static HatchLoopDto MapHatchLoop(Hatch.BoundaryPath path)
+    internal static HatchLoopDto MapHatchLoop(Hatch.BoundaryPath path) =>
+        MapHatchLoop(path, new XYZ(0, 0, 1), 0);
+
+    internal static HatchLoopDto MapHatchLoop(Hatch.BoundaryPath path, XYZ normal, double elevation)
     {
-        var pts = new List<double[]>();
+        // Boundary edges are sampled in OCS X/Y; the parent Hatch carries the
+        // shared Normal + Elevation that lifts these into 3D for the AAA flatten.
+        var ocs = new List<double[]>();
         foreach (var edge in path.Edges)
         {
             switch (edge)
             {
                 case Hatch.BoundaryPath.Line line:
-                    AppendUnique(pts, line.Start.X, line.Start.Y);
-                    AppendUnique(pts, line.End.X, line.End.Y);
+                    AppendUnique(ocs, line.Start.X, line.Start.Y);
+                    AppendUnique(ocs, line.End.X, line.End.Y);
                     break;
                 case Hatch.BoundaryPath.Arc arc:
-                    SampleArc(pts, arc.Center.X, arc.Center.Y, arc.Radius,
+                    // ACadSharp's Hatch.BoundaryPath.Arc.StartAngle / EndAngle are
+                    // already in RADIANS (unlike Entity.Arc which exposes degrees on
+                    // the read path). SampleArc takes radians directly.
+                    SampleArcRad(ocs, arc.Center.X, arc.Center.Y, arc.Radius,
                         arc.StartAngle, arc.EndAngle, arc.CounterClockWise);
                     break;
                 case Hatch.BoundaryPath.Ellipse ell:
-                    // 退化為主軸長度連續取樣;弧角同 arc 邏輯。
-                    SampleEllipse(pts, ell);
+                    SampleEllipseRad(ocs, ell);
                     break;
                 case Hatch.BoundaryPath.Polyline poly:
                     foreach (var v in poly.Vertices)
-                        AppendUnique(pts, v.X, v.Y);
+                        AppendUnique(ocs, v.X, v.Y);
                     break;
                 case Hatch.BoundaryPath.Spline sp:
                     if (sp.FitPoints?.Count >= 2)
-                        foreach (var p in sp.FitPoints) AppendUnique(pts, p.X, p.Y);
+                        foreach (var p in sp.FitPoints) AppendUnique(ocs, p.X, p.Y);
                     else if (sp.ControlPoints is not null)
-                        foreach (var p in sp.ControlPoints) AppendUnique(pts, p.X, p.Y);
+                        foreach (var p in sp.ControlPoints) AppendUnique(ocs, p.X, p.Y);
                     break;
             }
         }
+        var pts = ocs.Select(xy =>
+        {
+            var w = OcsToWcs(new XYZ(xy[0], xy[1], elevation), normal);
+            return new[] { w.X, w.Y };
+        }).ToList();
         var closed = (path.Flags & BoundaryPathFlags.Polyline) != 0
                   || pts.Count >= 3;
         return new HatchLoopDto(closed, pts);
@@ -529,35 +585,34 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         pts.Add(new[] { x, y });
     }
 
-    private static void SampleArc(List<double[]> pts, double cx, double cy,
-        double r, double startDeg, double endDeg, bool ccw)
+    // Hatch boundary Arc / Ellipse edges store angles in RADIANS (verified
+    // against ACadSharp 3.6.12). Don't convert from degrees — a misread sampled
+    // an off-screen point and painted a long diagonal across tablet.dwg's FOG cell.
+    private static void SampleArcRad(List<double[]> pts, double cx, double cy,
+        double r, double startRad, double endRad, bool ccw)
     {
-        var start = startDeg * Math.PI / 180.0;
-        var end = endDeg * Math.PI / 180.0;
-        var delta = end - start;
+        var delta = endRad - startRad;
         if (ccw && delta < 0) delta += 2 * Math.PI;
         if (!ccw && delta > 0) delta -= 2 * Math.PI;
         for (int i = 0; i <= HatchArcSamples; i++)
         {
-            var t = start + delta * i / HatchArcSamples;
+            var t = startRad + delta * i / HatchArcSamples;
             AppendUnique(pts, cx + r * Math.Cos(t), cy + r * Math.Sin(t));
         }
     }
 
-    private static void SampleEllipse(List<double[]> pts, Hatch.BoundaryPath.Ellipse e)
+    private static void SampleEllipseRad(List<double[]> pts, Hatch.BoundaryPath.Ellipse e)
     {
         var rx = Math.Sqrt(e.MajorAxisEndPoint.X * e.MajorAxisEndPoint.X +
                            e.MajorAxisEndPoint.Y * e.MajorAxisEndPoint.Y);
         var ry = rx * e.RadiusRatio;
         var rotation = Math.Atan2(e.MajorAxisEndPoint.Y, e.MajorAxisEndPoint.X);
-        var start = e.StartAngle * Math.PI / 180.0;
-        var end = e.EndAngle * Math.PI / 180.0;
-        var delta = end - start;
+        var delta = e.EndAngle - e.StartAngle;
         if (e.CounterClockWise && delta < 0) delta += 2 * Math.PI;
         if (!e.CounterClockWise && delta > 0) delta -= 2 * Math.PI;
         for (int i = 0; i <= HatchArcSamples; i++)
         {
-            var t = start + delta * i / HatchArcSamples;
+            var t = e.StartAngle + delta * i / HatchArcSamples;
             var localX = rx * Math.Cos(t);
             var localY = ry * Math.Sin(t);
             var x = e.Center.X + localX * Math.Cos(rotation) - localY * Math.Sin(rotation);
@@ -583,7 +638,27 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         Value = a.Value ?? string.Empty,
         Height = a.Height,
         Rotation = RadToDeg(a.Rotation),
+        WidthFactor = ResolveWidthFactor(a.WidthFactor),
+        ObliqueAngle = RadToDeg(a.ObliqueAngle),
+        FontName = ResolveFontName(a.Style),
+        HorizontalAlignment = MapHorizontalTextAlign(a.HorizontalAlignment),
+        VerticalAlignment = MapVerticalTextAlign(a.VerticalAlignment),
+        AlignmentPoint = XyToArray(a.AlignmentPoint),
     };
+
+    // DXF default WidthFactor is 1.0. Some malformed files leave it at 0 which
+    // would collapse the text to a vertical line — coerce to 1.0 in that case.
+    private static double ResolveWidthFactor(double widthFactor)
+        => widthFactor > 0 ? widthFactor : 1.0;
+
+    // Prefer the SHX/TTF filename so the renderer can map it to a substitute
+    // (e.g. "txt" / "romans.shx" → CAD-like stack). Returns null when the
+    // style is absent or unnamed so the JSON stays compact.
+    private static string? ResolveFontName(TextStyle? style)
+    {
+        var name = style?.Filename;
+        return string.IsNullOrWhiteSpace(name) ? null : name;
+    }
 
     // Dimension blocks are anonymous `*D###` block records that already contain
     // the resolved dimension lines / arrowheads / text. We forward them via an
@@ -853,11 +928,23 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         }
     }
 
+    // Arc / Circle / Ellipse: Center is in OCS — transform to WCS so the curve
+    // lands at the right place even when Normal != +Z. Note: the curve's PLANE
+    // is still emitted axis-aligned (we don't re-project a tilted arc onto
+    // WCS-XY); that's an acceptable approximation because current samples only
+    // contain non-+Z normals on vertex-based entities. Tilted-plane curves
+    // would need to be flattened to polyline samples (like Hatch).
+    private static double[] CenterToWcsXy(XYZ ocsCenter, XYZ normal)
+    {
+        var w = OcsToWcs(ocsCenter, normal);
+        return new[] { w.X, w.Y };
+    }
+
     private static ArcDto MapArc(Arc a) => new()
     {
         Layer = a.Layer.Name,
         Color = ToHexColor(a.Color),
-        Center = XyToArray(a.Center),
+        Center = CenterToWcsXy(a.Center, a.Normal),
         Radius = a.Radius,
         StartAngle = RadToDeg(a.StartAngle),
         EndAngle = RadToDeg(a.EndAngle),
@@ -867,7 +954,7 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
     {
         Layer = c.Layer.Name,
         Color = ToHexColor(c.Color),
-        Center = XyToArray(c.Center),
+        Center = CenterToWcsXy(c.Center, c.Normal),
         Radius = c.Radius,
     };
 
@@ -875,7 +962,7 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
     {
         Layer = e.Layer.Name,
         Color = ToHexColor(e.Color),
-        Center = XyToArray(e.Center),
+        Center = CenterToWcsXy(e.Center, e.Normal),
         MajorAxis = new[] { e.MajorAxisEndPoint.X, e.MajorAxisEndPoint.Y },
         Ratio = e.RadiusRatio,
         StartAngle = RadToDeg(e.StartParameter),
@@ -890,7 +977,35 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         Value = t.Value ?? string.Empty,
         Height = t.Height,
         Rotation = RadToDeg(t.Rotation),
+        WidthFactor = ResolveWidthFactor(t.WidthFactor),
+        ObliqueAngle = RadToDeg(t.ObliqueAngle),
+        FontName = ResolveFontName(t.Style),
+        HorizontalAlignment = MapHorizontalTextAlign(t.HorizontalAlignment),
+        VerticalAlignment = MapVerticalTextAlign(t.VerticalAlignment),
+        AlignmentPoint = XyToArray(t.AlignmentPoint),
     };
+
+    internal static string? MapHorizontalTextAlign(ACadSharp.Entities.TextHorizontalAlignment h)
+        => h switch
+        {
+            ACadSharp.Entities.TextHorizontalAlignment.Left => null,  // default, omit
+            ACadSharp.Entities.TextHorizontalAlignment.Center => "center",
+            ACadSharp.Entities.TextHorizontalAlignment.Right => "right",
+            ACadSharp.Entities.TextHorizontalAlignment.Aligned => "aligned",
+            ACadSharp.Entities.TextHorizontalAlignment.Middle => "middle",
+            ACadSharp.Entities.TextHorizontalAlignment.Fit => "fit",
+            _ => null,
+        };
+
+    internal static string? MapVerticalTextAlign(ACadSharp.Entities.TextVerticalAlignmentType v)
+        => v switch
+        {
+            ACadSharp.Entities.TextVerticalAlignmentType.Baseline => null,  // default, omit
+            ACadSharp.Entities.TextVerticalAlignmentType.Bottom => "bottom",
+            ACadSharp.Entities.TextVerticalAlignmentType.Middle => "middle",
+            ACadSharp.Entities.TextVerticalAlignmentType.Top => "top",
+            _ => null,
+        };
 
     internal static MTextDto MapMText(MText m) => new()
     {
@@ -902,6 +1017,10 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         Height = m.Height,
         Rotation = RadToDeg(m.Rotation),
         Width = m.RectangleWidth,
+        // MText has no per-entity width / oblique; inherit from the resolved style.
+        WidthFactor = ResolveWidthFactor(m.Style?.Width ?? 1.0),
+        ObliqueAngle = RadToDeg(m.Style?.ObliqueAngle ?? 0.0),
+        FontName = ResolveFontName(m.Style),
         AttachmentPoint = MapAttachmentPoint(m.AttachmentPoint),
     };
 
@@ -930,6 +1049,52 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
 
     private static double[] XyToArray(XYZ p) => new[] { p.X, p.Y };
     private static double[] XyToArray(XY p) => new[] { p.X, p.Y };
+
+    // DXF "Arbitrary Axis Algorithm" — converts an OCS point (X/Y in entity's
+    // local plane, Z = elevation along Normal) to WCS. Used by entities whose
+    // coordinates are stored in OCS rather than WCS: LwPolyline, Polyline2D,
+    // Solid (2D), Hatch boundaries, Arc/Circle/Ellipse centers, etc.
+    //
+    // Fast path: Normal ≈ +Z (the 99% case) → OCS == WCS, return unchanged.
+    // Spec: AutoCAD DXF Reference, "Arbitrary Axis Algorithm" section.
+    internal static XYZ OcsToWcs(XYZ ocsPoint, XYZ normal)
+    {
+        if (Math.Abs(normal.X) < 1e-9 && Math.Abs(normal.Y) < 1e-9 && normal.Z > 0)
+            return ocsPoint;
+
+        const double aaaThreshold = 1.0 / 64.0;
+        XYZ ax;
+        if (Math.Abs(normal.X) < aaaThreshold && Math.Abs(normal.Y) < aaaThreshold)
+            ax = Cross(new XYZ(0, 1, 0), normal);
+        else
+            ax = Cross(new XYZ(0, 0, 1), normal);
+        ax = Normalize(ax);
+        var ay = Normalize(Cross(normal, ax));
+
+        return new XYZ(
+            ocsPoint.X * ax.X + ocsPoint.Y * ay.X + ocsPoint.Z * normal.X,
+            ocsPoint.X * ax.Y + ocsPoint.Y * ay.Y + ocsPoint.Z * normal.Y,
+            ocsPoint.X * ax.Z + ocsPoint.Y * ay.Z + ocsPoint.Z * normal.Z);
+    }
+
+    // Convenience for 2D-OCS entities (LwPolyline / Polyline2D / Hatch) whose
+    // vertices carry X/Y in OCS plane and share a single Elevation as OCS-Z.
+    private static double[] OcsXyToWcsXy(XY ocsXy, double elevation, XYZ normal)
+    {
+        var w = OcsToWcs(new XYZ(ocsXy.X, ocsXy.Y, elevation), normal);
+        return new[] { w.X, w.Y };
+    }
+
+    private static XYZ Cross(XYZ a, XYZ b) => new(
+        a.Y * b.Z - a.Z * b.Y,
+        a.Z * b.X - a.X * b.Z,
+        a.X * b.Y - a.Y * b.X);
+
+    private static XYZ Normalize(XYZ v)
+    {
+        var len = Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+        return len > 0 ? new XYZ(v.X / len, v.Y / len, v.Z / len) : v;
+    }
 
     private static double RadToDeg(double rad) => rad * 180.0 / Math.PI;
 

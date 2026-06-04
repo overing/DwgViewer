@@ -31,13 +31,24 @@ public sealed record LineDto : EntityDto
     public required double[] End { get; init; }
 }
 
+// StartWidth / EndWidth are *segment* widths attached to the vertex that begins
+// the segment. null means "inherit from ConstantWidth"; emitted only when the
+// vertex genuinely overrides the polyline-level default, to keep the JSON small.
 [ExcludeFromCodeCoverage(Justification = "單純的資料結構，沒有邏輯需要測試")]
-public sealed record PolylineVertexDto(double[] Point, double? Bulge = null);
+public sealed record PolylineVertexDto(
+    double[] Point,
+    double? Bulge = null,
+    double? StartWidth = null,
+    double? EndWidth = null);
 
 [ExcludeFromCodeCoverage(Justification = "單純的資料結構，沒有邏輯需要測試")]
 public sealed record PolylineDto : EntityDto
 {
     public bool Closed { get; init; }
+    // Polyline-level default width applied to every segment unless overridden
+    // by per-vertex StartWidth / EndWidth. DONUT entities arrive as a closed
+    // 2-vertex LWPOLYLINE with bulge=1 and ConstantWidth = ring thickness.
+    public double? ConstantWidth { get; init; }
     public required IReadOnlyList<PolylineVertexDto> Vertices { get; init; }
 }
 
@@ -74,6 +85,26 @@ public sealed record TextDto : EntityDto
     public required string Value { get; init; }
     public required double Height { get; init; }
     public double Rotation { get; init; }
+    // Horizontal stretch (1.0 = no stretch). DWG TEXT stores it on the entity;
+    // tablet-style menu labels use 0.75 to fit compact cells.
+    public double WidthFactor { get; init; } = 1.0;
+    // Slant in degrees (positive = chars lean right). 0 = upright.
+    public double ObliqueAngle { get; init; }
+    // Font filename from the entity's TextStyle (e.g. "txt", "romans.shx",
+    // "arial.ttf"). Carried through so the renderer can pick a visually close
+    // substitute; null when the style is missing or unnamed.
+    public string? FontName { get; init; }
+    // Horizontal alignment: "left" | "center" | "right" | "aligned" | "middle" | "fit".
+    // For anything other than "left", the visual reference point is AlignmentPoint
+    // (frontend honours this). Optional — null/omitted means "left".
+    public string? HorizontalAlignment { get; init; }
+    // Vertical alignment: "baseline" | "bottom" | "middle" | "top".
+    // Maps directly to Canvas textBaseline (with "baseline" → "alphabetic").
+    public string? VerticalAlignment { get; init; }
+    // Secondary reference point used when alignment is non-left. ACadSharp keeps
+    // both InsertPoint and AlignmentPoint on the entity; we pass both through
+    // because some files leave AlignmentPoint at (0,0) even with H=Left.
+    public double[]? AlignmentPoint { get; init; }
 }
 
 [ExcludeFromCodeCoverage(Justification = "單純的資料結構，沒有邏輯需要測試")]
@@ -85,6 +116,11 @@ public sealed record MTextDto : EntityDto
     public required double Height { get; init; }
     public double Rotation { get; init; }
     public double Width { get; init; }
+    // MText has no per-entity WidthFactor / ObliqueAngle — both come from the
+    // resolved TextStyle. Defaults match the DXF defaults (1.0 / 0.0).
+    public double WidthFactor { get; init; } = 1.0;
+    public double ObliqueAngle { get; init; }
+    public string? FontName { get; init; }
     public string AttachmentPoint { get; init; } = "topLeft";
 }
 
