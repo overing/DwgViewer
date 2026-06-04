@@ -7,6 +7,7 @@ public interface IJobStore
     void Create(JobState state);
     JobState? Get(Guid id);
     bool TryUpdate(Guid id, Action<JobState> updater);
+    int PurgeOlderThan(DateTimeOffset cutoff);
 }
 
 public sealed class InMemoryJobStore : IJobStore
@@ -30,5 +31,16 @@ public sealed class InMemoryJobStore : IJobStore
             state.UpdatedAt = DateTimeOffset.UtcNow;
         }
         return true;
+    }
+
+    public int PurgeOlderThan(DateTimeOffset cutoff)
+    {
+        var removed = 0;
+        foreach (var kv in _jobs)
+        {
+            if (kv.Value.UpdatedAt < cutoff && _jobs.TryRemove(kv.Key, out _))
+                removed++;
+        }
+        return removed;
     }
 }

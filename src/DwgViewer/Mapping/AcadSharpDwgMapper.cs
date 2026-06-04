@@ -29,16 +29,16 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         var units = MapUnits(doc.Header.InsUnits);
         var layers = doc.Layers.Select(MapLayer).ToList();
 
+        var skipped = new Dictionary<string, int>(StringComparer.Ordinal);
+
         progress.Report(new(0.55, "reading-blocks"));
         var blocks = doc.BlockRecords
             .Where(b => !IsLayoutBlock(b.Name))
-            .ToDictionary(b => b.Name, MapBlock);
+            .ToDictionary(b => b.Name, b => MapBlock(b, skipped));
 
         progress.Report(new(0.75, "reading-entities"));
         var entities = doc.Entities
-            .Select(MapEntityOrNull)
-            .Where(e => e is not null)
-            .Select(e => e!)
+            .SelectMany(e => EmitEntityWithAttachments(e, skipped))
             .ToList();
 
         progress.Report(new(0.92, "serializing"));
@@ -50,7 +50,8 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
             new HeaderDto(acVersion, units, bbox),
             layers,
             blocks,
-            entities);
+            entities,
+            skipped);
     }
 
     internal void HandleNotification(NotificationEventArgs e)
@@ -86,32 +87,258 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
     {
         var color = ToHexColor(layer.Color) ?? "#FFFFFF";
         var visible = layer.IsOn && !layer.Flags.HasFlag(LayerFlags.Frozen);
-        return new LayerDto(layer.Name, color, layer.LineType?.Name ?? "Continuous", visible);
+        return new LayerDto(
+            layer.Name,
+            color,
+            layer.LineType?.Name ?? "Continuous",
+            visible,
+            ToLineWeightHundredthsMm(layer.LineWeight));
     }
 
-    private BlockDto MapBlock(BlockRecord b)
+    // ACadSharp's LineWeightType enum carries DWG raw values:
+    // - ByLayer (-1), ByBlock (-2), Default (-3) → null (frontend uses default)
+    // - 0 ~ 211 → that many 1/100 mm (e.g. 25 = 0.25mm)
+    internal static int? ToLineWeightHundredthsMm(LineWeightType lw)
+    {
+        var raw = (int)lw;
+        return raw < 0 ? null : raw;
+    }
+
+    private BlockDto MapBlock(BlockRecord b, Dictionary<string, int> skipped)
     {
         var basePoint = XyToArray(b.BlockEntity.BasePoint);
         var entities = b.Entities
-            .Select(MapEntityOrNull)
-            .Where(e => e is not null)
-            .Select(e => e!)
+            .SelectMany(e => EmitEntityWithAttachments(e, skipped))
             .ToList();
         return new BlockDto(basePoint, entities, b.IsAnonymous ? true : null);
     }
 
+    // Walks one source Entity into 1..N output DTOs.
+    // - INSERT.Attributes are WCS-positioned text that lives outside the
+    //   BlockRecord and must be emitted alongside the INSERT itself.
+    // - Mesh family (Mesh / PolyfaceMesh / PolygonMesh) decomposes into many
+    //   projected polyline edges; emit them as separate PolylineDto entries.
+    private IEnumerable<EntityDto> EmitEntityWithAttachments(Entity e, Dictionary<string, int> skipped)
+    {
+        switch (e)
+        {
+            case Mesh mesh:
+                foreach (var dto in MapMeshAsPolylines(mesh)) yield return dto;
+                yield break;
+            case PolyfaceMesh pfm:
+                foreach (var dto in MapPolyfaceMeshAsPolylines(pfm)) yield return dto;
+                yield break;
+            case PolygonMesh polym:
+                foreach (var dto in MapPolygonMeshAsPolylines(polym)) yield return dto;
+                yield break;
+            case Dimension dim:
+                var dimEmitted = false;
+                foreach (var dto in EmitDimension(dim))
+                {
+                    dimEmitted = true;
+                    yield return dto;
+                }
+                if (!dimEmitted) IncrementSkipped(skipped, dim.GetType().Name);
+                yield break;
+            case MultiLeader ml:
+                var mlEmitted = false;
+                foreach (var dto in EmitMultiLeader(ml))
+                {
+                    mlEmitted = true;
+                    yield return dto;
+                }
+                if (!mlEmitted) IncrementSkipped(skipped, nameof(MultiLeader));
+                yield break;
+            case RasterImage ri:
+                var riEmitted = false;
+                foreach (var dto in EmitRasterImagePlaceholder(ri))
+                {
+                    riEmitted = true;
+                    yield return dto;
+                }
+                if (!riEmitted) IncrementSkipped(skipped, nameof(RasterImage));
+                yield break;
+        }
+
+        var primary = MapEntityOrNull(e, skipped);
+        if (primary is not null) yield return primary;
+
+        if (e is Insert ins && ins.HasAttributes)
+        {
+            foreach (var attr in ins.Attributes)
+            {
+                var mapped = MapEntityOrNull(attr, skipped);
+                if (mapped is not null) yield return mapped;
+            }
+        }
+    }
+
+    private static IEnumerable<EntityDto> EmitDimension(Dimension d)
+    {
+        // Primary: Insert into the cached *D### block (full geometry).
+        var primary = MapDimensionAsInsert(d);
+        if (primary is not null)
+        {
+            yield return primary;
+            yield break;
+        }
+
+        // Fallback: synthesise a measurement line + its label text.
+        var line = TryBuildDimensionFallback(d);
+        if (line is not null) yield return line;
+
+        var label = TryBuildDimensionLabel(d);
+        if (label is not null) yield return label;
+    }
+
+    // RasterImage references an external file (ImageDefinition.FileName) — the
+    // bitmap bytes are NOT embedded in the DWG, so a web service can never
+    // resolve the user's local path. Best we can do is render a placeholder
+    // rectangle outlining where the image *would* go, with the filename as
+    // a label so the user understands what's missing.
+    private static IEnumerable<EntityDto> EmitRasterImagePlaceholder(RasterImage r)
+    {
+        var o = r.InsertPoint;
+        var u = r.UVector;
+        var v = r.VVector;
+        var sx = r.Size.X;
+        var sy = r.Size.Y;
+        if (!double.IsFinite(sx) || !double.IsFinite(sy) || sx <= 0 || sy <= 0)
+            yield break;
+
+        var layer = r.Layer.Name;
+        var color = ToHexColor(r.Color);
+        yield return new PolylineDto
+        {
+            Layer = layer,
+            Color = color,
+            Closed = true,
+            Vertices = new List<PolylineVertexDto>
+            {
+                new(new[] { o.X, o.Y }, null),
+                new(new[] { o.X + u.X * sx, o.Y + u.Y * sx }, null),
+                new(new[] { o.X + u.X * sx + v.X * sy, o.Y + u.Y * sx + v.Y * sy }, null),
+                new(new[] { o.X + v.X * sy, o.Y + v.Y * sy }, null),
+            },
+        };
+
+        var fileName = r.Definition?.FileName;
+        if (!string.IsNullOrEmpty(fileName))
+        {
+            // Centered text using bounding-box midpoint of the four corners.
+            var cx = o.X + (u.X * sx + v.X * sy) / 2.0;
+            var cy = o.Y + (u.Y * sx + v.Y * sy) / 2.0;
+            var label = $"[圖檔: {System.IO.Path.GetFileName(fileName)}]";
+            // Sized at 5% of the smaller dim — keeps the label readable at fit-to-view.
+            var height = Math.Min(sx, sy) * 0.05;
+            yield return new TextDto
+            {
+                Layer = layer,
+                Color = color,
+                Position = new[] { cx, cy },
+                Value = label,
+                Height = height > 0 ? height : 2.5,
+                Rotation = 0,
+            };
+        }
+    }
+
+    // MultiLeader carries its full geometry inside ContextData (leader lines +
+    // text label + optional content block). Emit each available piece.
+    private static IEnumerable<EntityDto> EmitMultiLeader(MultiLeader ml)
+    {
+        var ctx = ml.ContextData;
+        if (ctx is null) yield break;
+
+        var layer = ml.Layer.Name;
+        var color = ToHexColor(ml.Color);
+
+        // Leader lines: each LeaderRoot has Lines, each Line has Points.
+        foreach (var root in ctx.LeaderRoots)
+        {
+            foreach (var line in root.Lines)
+            {
+                var pts = line.Points;
+                if (pts is null || pts.Count < 2) continue;
+                yield return new PolylineDto
+                {
+                    Layer = layer,
+                    Color = color,
+                    Closed = false,
+                    Vertices = pts
+                        .Where(IsFinitePoint)
+                        .Select(p => new PolylineVertexDto(XyToArray(p), null))
+                        .ToList(),
+                };
+            }
+        }
+
+        // Optional content block (e.g. callout symbol).
+        if (ctx.BlockContent is not null && !string.IsNullOrEmpty(ctx.BlockContent.Name))
+        {
+            yield return new InsertDto
+            {
+                Layer = layer,
+                Color = color,
+                BlockName = ctx.BlockContent.Name,
+                Position = XyToArray(ctx.BlockContentLocation),
+                Scale = new[] { ctx.BlockContentScale.X, ctx.BlockContentScale.Y, ctx.BlockContentScale.Z },
+                Rotation = RadToDeg(ctx.BlockContentRotation),
+            };
+        }
+
+        // Text label.
+        if (!string.IsNullOrEmpty(ctx.TextLabel) && IsFinitePoint(ctx.TextLocation))
+        {
+            yield return new TextDto
+            {
+                Layer = layer,
+                Color = color,
+                Position = XyToArray(ctx.TextLocation),
+                Value = ctx.TextLabel,
+                Height = ctx.TextHeight > 0 ? ctx.TextHeight : 2.5,
+                Rotation = RadToDeg(ctx.TextRotation),
+            };
+        }
+    }
+
+    private static TextDto? TryBuildDimensionLabel(Dimension d)
+    {
+        var text = d.Text;
+        if (string.IsNullOrEmpty(text)) return null;
+        var pos = d.TextMiddlePoint;
+        if (!IsFinitePoint(pos)) return null;
+        return new TextDto
+        {
+            Layer = d.Layer.Name,
+            Color = ToHexColor(d.Color),
+            Position = XyToArray(pos),
+            Value = text,
+            Height = d.Style?.TextHeight is > 0 ? d.Style.TextHeight : 2.5,
+            Rotation = RadToDeg(d.TextRotation),
+        };
+    }
+
     [ExcludeFromCodeCoverage(Justification = "Try 包裝;dispatch 邏輯在 MapEntityCore,catch 為防禦性無法重現")]
-    private EntityDto? MapEntityOrNull(Entity entity)
+    private EntityDto? MapEntityOrNull(Entity entity, Dictionary<string, int> skipped)
     {
         try
         {
-            return MapEntityCore(entity);
+            var mapped = MapEntityCore(entity);
+            if (mapped is null) IncrementSkipped(skipped, entity.GetType().Name);
+            return mapped;
         }
         catch (Exception ex)
         {
             log.LogSkipUnmappableEntity(LogLevel.Debug, entity.GetType().Name, ex);
+            IncrementSkipped(skipped, entity.GetType().Name);
             return null;
         }
+    }
+
+    private static void IncrementSkipped(Dictionary<string, int> skipped, string typeName)
+    {
+        skipped[typeName] = skipped.TryGetValue(typeName, out var n) ? n + 1 : 1;
     }
 
     private static EntityDto? MapEntityCore(Entity entity) => entity switch
@@ -121,6 +348,28 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         Ellipse ellipse => MapEllipse(ellipse),
         Line line => MapLine(line),
         LwPolyline lwp => MapLwPolyline(lwp),
+        Polyline2D p2 => MapPolyline2D(p2),
+        Polyline3D p3 => MapPolyline3D(p3),
+        Spline spline => MapSpline(spline),
+        Solid solid => MapSolid2D(solid),
+        Face3D face => MapFace3D(face),
+        Hatch hatch => MapHatch(hatch),
+        Leader leader => MapLeader(leader),
+        MLine mline => MapMLine(mline),
+        XLine xline => MapXLine(xline),
+        Ray ray => MapRay(ray),
+        Wipeout wipe => MapWipeout(wipe),
+        Viewport vp => MapViewport(vp),
+        // AttributeBase (TextEntity subclass) renders identically to text;
+        // Insert.Attributes are expanded separately in EmitAttachments.
+        AttributeBase attr => MapAttribute(attr),
+        // Tolerance lacks the `Block` cache that Dimensions have — render the
+        // feature-control text at its insertion point as a minimal fallback.
+        Tolerance tol => MapTolerance(tol),
+        // AEC Wall — project the centerline + width offsets onto XY.
+        ACadSharp.Entities.AecObjects.Wall wall => MapAecWall(wall),
+        // Dimension is handled by EmitEntityWithAttachments so that a fallback
+        // can yield both a measurement line AND its label text.
         MText mtext => MapMText(mtext),
         TextEntity text => MapText(text),
         Point pt => MapPoint(pt),
@@ -147,6 +396,462 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
                 v.Bulge == 0 ? null : v.Bulge))
             .ToList(),
     };
+
+    internal static PolylineDto MapPolyline2D(Polyline2D p) => new()
+    {
+        Layer = p.Layer.Name,
+        Color = ToHexColor(p.Color),
+        Closed = p.IsClosed,
+        Vertices = p.Vertices
+            .Select(v => new PolylineVertexDto(
+                XyToArray(v.Location),
+                v.Bulge == 0 ? null : v.Bulge))
+            .ToList(),
+    };
+
+    // 3D Polyline projects Z away. Bulge is preserved in the schema for
+    // consistency with the 2D polyline DTO but ACadSharp's Vertex3D bulge is
+    // typically 0 for straight-segment 3D polylines.
+    internal static PolylineDto MapPolyline3D(Polyline3D p) => new()
+    {
+        Layer = p.Layer.Name,
+        Color = ToHexColor(p.Color),
+        Closed = p.IsClosed,
+        Vertices = p.Vertices
+            .Select(v => new PolylineVertexDto(
+                XyToArray(v.Location),
+                v.Bulge == 0 ? null : v.Bulge))
+            .ToList(),
+    };
+
+    // Wave 1: flatten via FitPoints (preferred) or ControlPoints fallback.
+    // No NURBS evaluation — proper de Boor sampling is wave 3 territory.
+    internal static SplineDto MapSpline(Spline s)
+    {
+        var raw = (s.FitPoints?.Count ?? 0) >= 2
+            ? (IList<XYZ>)s.FitPoints!
+            : (s.ControlPoints ?? new List<XYZ>());
+
+        return new SplineDto
+        {
+            Layer = s.Layer.Name,
+            Color = ToHexColor(s.Color),
+            Closed = s.IsClosed,
+            Points = raw.Select(XyToArray).ToList(),
+        };
+    }
+
+    internal static Solid2DDto MapSolid2D(Solid s) => new()
+    {
+        Layer = s.Layer.Name,
+        Color = ToHexColor(s.Color),
+        Corners = new[]
+        {
+            XyToArray(s.FirstCorner),
+            XyToArray(s.SecondCorner),
+            XyToArray(s.ThirdCorner),
+            XyToArray(s.FourthCorner),
+        },
+    };
+
+    // 3D FACE — Z dropped, emit as a closed outline polyline so the renderer
+    // strokes (not fills). Corner order is 0-1-2-3 in DWG (not bowtie like SOLID).
+    // If the 4th corner duplicates the 3rd, the result is a triangle.
+    internal static PolylineDto MapFace3D(Face3D f)
+    {
+        var verts = new List<PolylineVertexDto>
+        {
+            new(XyToArray(f.FirstCorner), null),
+            new(XyToArray(f.SecondCorner), null),
+            new(XyToArray(f.ThirdCorner), null),
+        };
+        if (!f.FourthCorner.Equals(f.ThirdCorner))
+            verts.Add(new(XyToArray(f.FourthCorner), null));
+        return new PolylineDto
+        {
+            Layer = f.Layer.Name,
+            Color = ToHexColor(f.Color),
+            Closed = true,
+            Vertices = verts,
+        };
+    }
+
+    internal static HatchDto MapHatch(Hatch h) => new()
+    {
+        Layer = h.Layer.Name,
+        Color = ToHexColor(h.Color),
+        IsSolid = h.IsSolid,
+        PatternName = h.Pattern?.Name,
+        Loops = h.Paths.Select(MapHatchLoop).ToList(),
+    };
+
+    private const int HatchArcSamples = 24;
+
+    internal static HatchLoopDto MapHatchLoop(Hatch.BoundaryPath path)
+    {
+        var pts = new List<double[]>();
+        foreach (var edge in path.Edges)
+        {
+            switch (edge)
+            {
+                case Hatch.BoundaryPath.Line line:
+                    AppendUnique(pts, line.Start.X, line.Start.Y);
+                    AppendUnique(pts, line.End.X, line.End.Y);
+                    break;
+                case Hatch.BoundaryPath.Arc arc:
+                    SampleArc(pts, arc.Center.X, arc.Center.Y, arc.Radius,
+                        arc.StartAngle, arc.EndAngle, arc.CounterClockWise);
+                    break;
+                case Hatch.BoundaryPath.Ellipse ell:
+                    // 退化為主軸長度連續取樣;弧角同 arc 邏輯。
+                    SampleEllipse(pts, ell);
+                    break;
+                case Hatch.BoundaryPath.Polyline poly:
+                    foreach (var v in poly.Vertices)
+                        AppendUnique(pts, v.X, v.Y);
+                    break;
+                case Hatch.BoundaryPath.Spline sp:
+                    if (sp.FitPoints?.Count >= 2)
+                        foreach (var p in sp.FitPoints) AppendUnique(pts, p.X, p.Y);
+                    else if (sp.ControlPoints is not null)
+                        foreach (var p in sp.ControlPoints) AppendUnique(pts, p.X, p.Y);
+                    break;
+            }
+        }
+        var closed = (path.Flags & BoundaryPathFlags.Polyline) != 0
+                  || pts.Count >= 3;
+        return new HatchLoopDto(closed, pts);
+    }
+
+    private static void AppendUnique(List<double[]> pts, double x, double y)
+    {
+        if (pts.Count > 0 && pts[^1][0] == x && pts[^1][1] == y) return;
+        pts.Add(new[] { x, y });
+    }
+
+    private static void SampleArc(List<double[]> pts, double cx, double cy,
+        double r, double startDeg, double endDeg, bool ccw)
+    {
+        var start = startDeg * Math.PI / 180.0;
+        var end = endDeg * Math.PI / 180.0;
+        var delta = end - start;
+        if (ccw && delta < 0) delta += 2 * Math.PI;
+        if (!ccw && delta > 0) delta -= 2 * Math.PI;
+        for (int i = 0; i <= HatchArcSamples; i++)
+        {
+            var t = start + delta * i / HatchArcSamples;
+            AppendUnique(pts, cx + r * Math.Cos(t), cy + r * Math.Sin(t));
+        }
+    }
+
+    private static void SampleEllipse(List<double[]> pts, Hatch.BoundaryPath.Ellipse e)
+    {
+        var rx = Math.Sqrt(e.MajorAxisEndPoint.X * e.MajorAxisEndPoint.X +
+                           e.MajorAxisEndPoint.Y * e.MajorAxisEndPoint.Y);
+        var ry = rx * e.RadiusRatio;
+        var rotation = Math.Atan2(e.MajorAxisEndPoint.Y, e.MajorAxisEndPoint.X);
+        var start = e.StartAngle * Math.PI / 180.0;
+        var end = e.EndAngle * Math.PI / 180.0;
+        var delta = end - start;
+        if (e.CounterClockWise && delta < 0) delta += 2 * Math.PI;
+        if (!e.CounterClockWise && delta > 0) delta -= 2 * Math.PI;
+        for (int i = 0; i <= HatchArcSamples; i++)
+        {
+            var t = start + delta * i / HatchArcSamples;
+            var localX = rx * Math.Cos(t);
+            var localY = ry * Math.Sin(t);
+            var x = e.Center.X + localX * Math.Cos(rotation) - localY * Math.Sin(rotation);
+            var y = e.Center.Y + localX * Math.Sin(rotation) + localY * Math.Cos(rotation);
+            AppendUnique(pts, x, y);
+        }
+    }
+
+    internal static LeaderDto MapLeader(Leader l) => new()
+    {
+        Layer = l.Layer.Name,
+        Color = ToHexColor(l.Color),
+        Vertices = l.Vertices.Select(v => XyToArray(v)).ToList(),
+        HasArrow = l.ArrowHeadEnabled,
+    };
+
+    // AttributeEntity / AttributeDefinition both inherit TextEntity; render as text.
+    internal static TextDto MapAttribute(AttributeBase a) => new()
+    {
+        Layer = a.Layer.Name,
+        Color = ToHexColor(a.Color),
+        Position = XyToArray(a.InsertPoint),
+        Value = a.Value ?? string.Empty,
+        Height = a.Height,
+        Rotation = RadToDeg(a.Rotation),
+    };
+
+    // Dimension blocks are anonymous `*D###` block records that already contain
+    // the resolved dimension lines / arrowheads / text. We forward them via an
+    // Insert at the origin so the frontend's existing block-lookup renders them.
+    internal static InsertDto? MapDimensionAsInsert(Dimension d)
+    {
+        var name = d.Block?.Name;
+        if (string.IsNullOrEmpty(name)) return null;
+        return new InsertDto
+        {
+            Layer = d.Layer.Name,
+            Color = ToHexColor(d.Color),
+            BlockName = name,
+            Position = new[] { 0.0, 0.0 },
+            Scale = new[] { 1.0, 1.0, 1.0 },
+            Rotation = 0.0,
+        };
+    }
+
+    // Coarse fallback for dims whose Block cache wasn't populated by ACadSharp.
+    // Picks a sensible 2-point span per dim subtype; caller combines this with
+    // TryBuildDimensionLabel to surface both line + text.
+    internal static PolylineDto? TryBuildDimensionFallback(Dimension d) => d switch
+    {
+        DimensionLinear l => DimensionFallbackLine(l.Layer, l.Color, l.FirstPoint, l.SecondPoint, l.TextMiddlePoint, l.Text),
+        DimensionAligned a => DimensionFallbackLine(a.Layer, a.Color, a.FirstPoint, a.SecondPoint, a.TextMiddlePoint, a.Text),
+        DimensionAngular2Line a => DimensionFallbackLine(a.Layer, a.Color, a.FirstPoint, a.SecondPoint, a.TextMiddlePoint, a.Text),
+        DimensionAngular3Pt a => DimensionFallbackLine(a.Layer, a.Color, a.FirstPoint, a.SecondPoint, a.TextMiddlePoint, a.Text),
+        DimensionDiameter di => DimensionFallbackLine(di.Layer, di.Color, di.Center, di.DefinitionPoint, di.TextMiddlePoint, di.Text),
+        DimensionRadius r => DimensionFallbackLine(r.Layer, r.Color, r.AngleVertex, r.DefinitionPoint, r.TextMiddlePoint, r.Text),
+        DimensionOrdinate o => DimensionFallbackLine(o.Layer, o.Color, o.FeatureLocation, o.LeaderEndpoint, o.TextMiddlePoint, o.Text),
+        _ => null,
+    };
+
+    // Wraps the dim fallback line + optional label text into a single PolylineDto-
+    // style composite carrier. We re-use PolylineDto for the line, and rely on the
+    // caller to also emit the text via EmitEntityWithAttachments.
+    private static PolylineDto? DimensionFallbackLine(
+        Layer layer, Color color, XYZ a, XYZ b, XYZ _textPos, string? _text)
+    {
+        if (!IsFinitePoint(a) || !IsFinitePoint(b)) return null;
+        if (a.Equals(b)) return null;
+        return new PolylineDto
+        {
+            Layer = layer.Name,
+            Color = ToHexColor(color),
+            Closed = false,
+            Vertices = new List<PolylineVertexDto>
+            {
+                new(XyToArray(a), null),
+                new(XyToArray(b), null),
+            },
+        };
+    }
+
+    private static bool IsFinitePoint(XYZ p) =>
+        double.IsFinite(p.X) && double.IsFinite(p.Y);
+
+    // AEC Wall — emit the centerline. Width-based offset rectangle is left for
+    // a future pass; centerline gives the floor-plan-correct geometry already.
+    internal static PolylineDto? MapAecWall(ACadSharp.Entities.AecObjects.Wall w)
+    {
+        if (!IsFinitePoint(w.StartPoint) || !IsFinitePoint(w.EndPoint)) return null;
+        if (w.StartPoint.Equals(w.EndPoint)) return null;
+        return new PolylineDto
+        {
+            Layer = w.Layer.Name,
+            Color = ToHexColor(w.Color),
+            Closed = false,
+            Vertices = new List<PolylineVertexDto>
+            {
+                new(XyToArray(w.StartPoint), null),
+                new(XyToArray(w.EndPoint), null),
+            },
+        };
+    }
+
+    // Tolerance is a feature control frame; without the dim block it would
+    // normally carry, we surface its label text at the insertion point as the
+    // minimum-visible fallback.
+    internal static TextDto? MapTolerance(Tolerance t)
+    {
+        if (string.IsNullOrEmpty(t.Text)) return null;
+        return new TextDto
+        {
+            Layer = t.Layer.Name,
+            Color = ToHexColor(t.Color),
+            Position = XyToArray(t.InsertionPoint),
+            Value = t.Text,
+            Height = t.Style?.TextHeight is > 0 ? t.Style.TextHeight : 2.5,
+            Rotation = 0,
+        };
+    }
+
+    // XLine / Ray are infinite — extend ±L along Direction so they show up at
+    // typical view scales. This is intentionally approximate; the renderer
+    // doesn't clip to viewport like a real CAD app would.
+    private const double InfiniteLineExtent = 100_000.0;
+
+    internal static LineDto MapXLine(XLine x) => new()
+    {
+        Layer = x.Layer.Name,
+        Color = ToHexColor(x.Color),
+        Start = new[] { x.FirstPoint.X - x.Direction.X * InfiniteLineExtent,
+                        x.FirstPoint.Y - x.Direction.Y * InfiniteLineExtent },
+        End   = new[] { x.FirstPoint.X + x.Direction.X * InfiniteLineExtent,
+                        x.FirstPoint.Y + x.Direction.Y * InfiniteLineExtent },
+    };
+
+    internal static LineDto MapRay(Ray r) => new()
+    {
+        Layer = r.Layer.Name,
+        Color = ToHexColor(r.Color),
+        Start = XyToArray(r.StartPoint),
+        End   = new[] { r.StartPoint.X + r.Direction.X * InfiniteLineExtent,
+                        r.StartPoint.Y + r.Direction.Y * InfiniteLineExtent },
+    };
+
+    // MLine — collapse the multi-line offsets to the spine polyline. Honouring
+    // each element offset is wave 4 territory.
+    internal static PolylineDto MapMLine(MLine m) => new()
+    {
+        Layer = m.Layer.Name,
+        Color = ToHexColor(m.Color),
+        Closed = (m.Flags & MLineFlags.Closed) != 0,
+        Vertices = m.Vertices
+            .Select(v => new PolylineVertexDto(XyToArray(v.Position), null))
+            .ToList(),
+    };
+
+    // Wipeout — outline the 4-corner image frame (we cannot honour the clip
+    // boundary or actually mask underlying entities in a layered renderer).
+    internal static PolylineDto MapWipeout(Wipeout w)
+    {
+        var o = w.InsertPoint;
+        var u = w.UVector;
+        var v = w.VVector;
+        var sx = w.Size.X;
+        var sy = w.Size.Y;
+        var corners = new List<PolylineVertexDto>
+        {
+            new(new[] { o.X, o.Y }, null),
+            new(new[] { o.X + u.X * sx, o.Y + u.Y * sx }, null),
+            new(new[] { o.X + u.X * sx + v.X * sy, o.Y + u.Y * sx + v.Y * sy }, null),
+            new(new[] { o.X + v.X * sy, o.Y + v.Y * sy }, null),
+        };
+        return new PolylineDto
+        {
+            Layer = w.Layer.Name,
+            Color = ToHexColor(w.Color),
+            Closed = true,
+            Vertices = corners,
+        };
+    }
+
+    // Viewport — outline only. The proper behaviour is to clip and re-render
+    // Model Space into this rectangle; that's a separate frontend pass.
+    internal static PolylineDto MapViewport(Viewport vp)
+    {
+        var cx = vp.Center.X;
+        var cy = vp.Center.Y;
+        var hw = vp.Width / 2.0;
+        var hh = vp.Height / 2.0;
+        return new PolylineDto
+        {
+            Layer = vp.Layer.Name,
+            Color = ToHexColor(vp.Color),
+            Closed = true,
+            Vertices = new List<PolylineVertexDto>
+            {
+                new(new[] { cx - hw, cy - hh }, null),
+                new(new[] { cx + hw, cy - hh }, null),
+                new(new[] { cx + hw, cy + hh }, null),
+                new(new[] { cx - hw, cy + hh }, null),
+            },
+        };
+    }
+
+    // 3D MESH — each face becomes one closed polyline projected to XY.
+    // No edge dedup (acceptable for the small mesh counts we expect; a future
+    // pass can hash edges if perf bites).
+    private static IEnumerable<EntityDto> MapMeshAsPolylines(Mesh mesh)
+    {
+        var verts = mesh.Vertices;
+        var layer = mesh.Layer.Name;
+        var color = ToHexColor(mesh.Color);
+        foreach (var face in mesh.Faces)
+        {
+            if (face is null || face.Length < 3) continue;
+            var loop = new List<PolylineVertexDto>(face.Length);
+            foreach (var idx in face)
+            {
+                if (idx < 0 || idx >= verts.Count) continue;
+                loop.Add(new(XyToArray(verts[idx]), null));
+            }
+            if (loop.Count < 2) continue;
+            yield return new PolylineDto
+            {
+                Layer = layer,
+                Color = color,
+                Closed = true,
+                Vertices = loop,
+            };
+        }
+    }
+
+    // POLYFACE MESH — VertexFaceRecord.Index{1..4} are 1-based into Vertices;
+    // a negative index marks an invisible edge (we still emit it for the
+    // outline). A 0 fourth index marks a triangle.
+    private static IEnumerable<EntityDto> MapPolyfaceMeshAsPolylines(PolyfaceMesh pfm)
+    {
+        var coords = pfm.Vertices.Select(v => XyToArray(v.Location)).ToList();
+        var layer = pfm.Layer.Name;
+        var color = ToHexColor(pfm.Color);
+        foreach (var face in pfm.Faces)
+        {
+            var raw = new[] { face.Index1, face.Index2, face.Index3, face.Index4 };
+            var loop = new List<PolylineVertexDto>(4);
+            foreach (var i in raw)
+            {
+                var abs = Math.Abs(i);
+                if (abs == 0 || abs > coords.Count) continue;
+                loop.Add(new(coords[abs - 1], null));
+            }
+            if (loop.Count < 2) continue;
+            yield return new PolylineDto
+            {
+                Layer = layer,
+                Color = color,
+                Closed = true,
+                Vertices = loop,
+            };
+        }
+    }
+
+    // POLYGON MESH — flat M×N grid; emit row + column lines as separate
+    // polylines. IsClosed in either dimension wraps the corresponding edge.
+    private static IEnumerable<EntityDto> MapPolygonMeshAsPolylines(PolygonMesh mesh)
+    {
+        var m = mesh.MVertexCount;
+        var n = mesh.NVertexCount;
+        if (m < 2 || n < 2) yield break;
+        var coords = mesh.Vertices.Select(v => XyToArray(v.Location)).ToList();
+        if (coords.Count < m * n) yield break;
+
+        var layer = mesh.Layer.Name;
+        var color = ToHexColor(mesh.Color);
+        var flags = mesh.Flags;
+        var mClosed = (flags & PolylineFlags.ClosedPolylineOrClosedPolygonMeshInM) != 0;
+        var nClosed = (flags & PolylineFlags.ClosedPolygonMeshInN) != 0;
+
+        // Row lines: for each i in [0,m), vertices i*n .. i*n+n-1
+        for (int i = 0; i < m; i++)
+        {
+            var row = new List<PolylineVertexDto>(n);
+            for (int j = 0; j < n; j++) row.Add(new(coords[i * n + j], null));
+            yield return new PolylineDto
+            { Layer = layer, Color = color, Closed = nClosed, Vertices = row };
+        }
+        // Column lines: for each j in [0,n), vertices 0*n+j .. (m-1)*n+j
+        for (int j = 0; j < n; j++)
+        {
+            var col = new List<PolylineVertexDto>(m);
+            for (int i = 0; i < m; i++) col.Add(new(coords[i * n + j], null));
+            yield return new PolylineDto
+            { Layer = layer, Color = color, Closed = mClosed, Vertices = col };
+        }
+    }
 
     private static ArcDto MapArc(Arc a) => new()
     {

@@ -30,8 +30,10 @@ builder.Services.AddSingleton(sp => sp.GetRequiredService<Channel<DwgJob>>().Wri
 
 builder.Services.AddSingleton<IJobStore, InMemoryJobStore>();
 builder.Services.AddSingleton<IJobEventBus, InMemoryJobEventBus>();
+builder.Services.AddSingleton<IJobCache, InMemoryJobCache>();
 builder.Services.AddScoped<IDwgMapper, AcadSharpDwgMapper>();
 builder.Services.AddHostedService<DwgParseWorker>();
+builder.Services.AddHostedService<JobTtlSweeper>();
 
 var app = builder.Build();
 

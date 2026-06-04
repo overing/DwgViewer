@@ -127,4 +127,38 @@ public sealed class InMemoryJobStoreUnitTests
         // hardening (e.g. throwing on duplicate id) is visible as a contract change.
         Assert.Same(replacement, store.Get(id));
     }
+
+    [Fact(DisplayName = "PurgeOlderThan:移除 UpdatedAt < cutoff 的 job,保留較新")]
+    public void PurgeOlderThan_RemovesStaleAndKeepsFresh()
+    {
+        // Arrange
+        var store = new InMemoryJobStore();
+        var oldId = Guid.NewGuid();
+        var freshId = Guid.NewGuid();
+        var baseTime = new DateTimeOffset(2026, 6, 3, 12, 0, 0, TimeSpan.Zero);
+        store.Create(new JobState { JobId = oldId, CreatedAt = baseTime, Status = JobStatus.Succeeded });
+        store.Create(new JobState { JobId = freshId, CreatedAt = baseTime.AddMinutes(45), Status = JobStatus.Queued });
+
+        // Act: cutoff at +30min — old job is older, fresh job is newer.
+        var cutoff = baseTime.AddMinutes(30);
+        var purged = store.PurgeOlderThan(cutoff);
+
+        // Assert
+        Assert.Equal(1, purged);
+        Assert.Null(store.Get(oldId));
+        Assert.NotNull(store.Get(freshId));
+    }
+
+    [Fact(DisplayName = "PurgeOlderThan:cutoff 在所有 job 之前 → 不移除任何")]
+    public void PurgeOlderThan_FutureCutoff_RemovesNothing()
+    {
+        var store = new InMemoryJobStore();
+        var id = Guid.NewGuid();
+        store.Create(new JobState { JobId = id, CreatedAt = DateTimeOffset.UtcNow, Status = JobStatus.Queued });
+
+        var purged = store.PurgeOlderThan(DateTimeOffset.UnixEpoch);
+
+        Assert.Equal(0, purged);
+        Assert.NotNull(store.Get(id));
+    }
 }

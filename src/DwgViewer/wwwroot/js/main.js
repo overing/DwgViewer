@@ -15,7 +15,27 @@ const els = {
     phaseText: document.getElementById('phase-text'),
     canvas: document.getElementById('canvas'),
     entityCount: document.getElementById('entity-count'),
+    skippedCount: document.getElementById('skipped-count'),
     backBtn: document.getElementById('back-btn'),
+    zoomFitBtn: document.getElementById('zoom-fit-btn'),
+    layersToggleBtn: document.getElementById('layers-toggle-btn'),
+    layersPanel: document.getElementById('layers-panel'),
+    layersList: document.getElementById('layers-list'),
+    layersAllBtn: document.getElementById('layers-all-btn'),
+    layersNoneBtn: document.getElementById('layers-none-btn'),
+    cursorCoords: document.getElementById('cursor-coords'),
+    measureBtn: document.getElementById('measure-btn'),
+    measureReadout: document.getElementById('measure-readout'),
+    canvasSection: document.getElementById('canvas-section'),
+    recentUploads: document.getElementById('recent-uploads'),
+    entityTooltip: document.getElementById('entity-tooltip'),
+    searchBtn: document.getElementById('search-btn'),
+    searchPanel: document.getElementById('search-panel'),
+    searchInput: document.getElementById('search-input'),
+    searchCloseBtn: document.getElementById('search-close-btn'),
+    searchCount: document.getElementById('search-count'),
+    searchResults: document.getElementById('search-results'),
+    exportPngBtn: document.getElementById('export-png-btn'),
     errorMessage: document.getElementById('error-message'),
     errorDetail: document.getElementById('error-detail'),
     retryBtn: document.getElementById('retry-btn'),
@@ -25,7 +45,13 @@ const SUPPORTED_VERSIONS = new Set([
     'AC1014', 'AC1015', 'AC1018', 'AC1021', 'AC1024', 'AC1027', 'AC1032',
 ]);
 
-let state = { eventSource: null, viewport: null };
+let state = {
+    eventSource: null,
+    pollTimer: null,
+    viewport: null,
+    layers: null,
+    measure: { active: false, points: [], cursor: null },
+};
 
 function showScreen(name) {
     for (const [key, el] of Object.entries(screens)) {
@@ -38,7 +64,13 @@ function resetState() {
         state.eventSource.close();
         state.eventSource = null;
     }
+    if (state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+    }
     state.viewport = null;
+    state.entityIndex = null;
+    els.entityTooltip.hidden = true;
 }
 
 async function preValidate(file) {
@@ -56,21 +88,66 @@ async function preValidate(file) {
     return null;
 }
 
-els.fileInput.addEventListener('change', async () => {
-    const file = els.fileInput.files?.[0];
+async function acceptFile(file) {
     els.prevalidateMsg.hidden = true;
     if (!file) {
         els.uploadBtn.disabled = true;
-        return;
+        return false;
     }
     const err = await preValidate(file);
     if (err) {
         els.prevalidateMsg.textContent = err;
         els.prevalidateMsg.hidden = false;
         els.uploadBtn.disabled = true;
-    } else {
-        els.uploadBtn.disabled = false;
+        return false;
     }
+    els.uploadBtn.disabled = false;
+    return true;
+}
+
+els.fileInput.addEventListener('change', () => {
+    acceptFile(els.fileInput.files?.[0]);
+});
+
+// Drag-and-drop on the upload section. dragenter / dragover both fire on every
+// child element due to bubbling — we rely on a counter to know when we've
+// actually left the drop target, otherwise the highlight flickers as the
+// pointer crosses child boundaries.
+let dragDepth = 0;
+const uploadBox = screens.upload.querySelector('.upload-box') ?? screens.upload;
+
+screens.upload.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth++;
+    uploadBox.classList.add('drag-over');
+});
+screens.upload.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+});
+screens.upload.addEventListener('dragleave', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    dragDepth--;
+    if (dragDepth <= 0) {
+        dragDepth = 0;
+        uploadBox.classList.remove('drag-over');
+    }
+});
+screens.upload.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    uploadBox.classList.remove('drag-over');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    // Mirror the dropped file into the input so the visible filename matches.
+    try {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        els.fileInput.files = dt.files;
+    } catch { /* DataTransfer not writable in some browsers; ignore */ }
+    await acceptFile(file);
 });
 
 els.uploadBtn.addEventListener('click', async () => {
@@ -93,8 +170,227 @@ els.retryBtn.addEventListener('click', () => {
     showScreen('upload');
 });
 
+els.zoomFitBtn.addEventListener('click', () => zoomToFit());
+
+// Keyboard shortcut F: zoom to fit. Only active when canvas is shown so
+// shortcut doesn't interfere with the upload form.
+window.addEventListener('keydown', (e) => {
+    if (e.key !== 'f' && e.key !== 'F') return;
+    if (!state.viewport) return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    e.preventDefault();
+    zoomToFit();
+});
+
+function zoomToFit() {
+    if (!state.viewport) return;
+    state.viewport.recomputeFit();
+    state.viewport.draw();
+}
+
+els.layersToggleBtn.addEventListener('click', () => {
+    els.layersPanel.hidden = !els.layersPanel.hidden;
+});
+els.layersAllBtn.addEventListener('click', () => setAllLayers(true));
+els.layersNoneBtn.addEventListener('click', () => setAllLayers(false));
+
+// Keyboard shortcut L: toggle layers panel.
+window.addEventListener('keydown', (e) => {
+    if (e.key !== 'l' && e.key !== 'L') return;
+    if (!state.viewport) return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    e.preventDefault();
+    els.layersPanel.hidden = !els.layersPanel.hidden;
+});
+
+function renderLayersPanel(layers) {
+    state.layers = layers;
+    els.layersList.innerHTML = '';
+    const sorted = [...layers].sort((a, b) => a.name.localeCompare(b.name));
+    for (const layer of sorted) {
+        const li = document.createElement('li');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = layer.visible;
+        cb.addEventListener('change', () => {
+            layer.visible = cb.checked;
+            state.viewport?.draw();
+        });
+        const swatch = document.createElement('span');
+        swatch.className = 'layer-swatch';
+        swatch.style.backgroundColor = layer.color ?? '#cccccc';
+        const name = document.createElement('span');
+        name.className = 'layer-name';
+        name.textContent = layer.name;
+        li.append(cb, swatch, name);
+        li.addEventListener('click', (ev) => {
+            if (ev.target !== cb) {
+                cb.checked = !cb.checked;
+                cb.dispatchEvent(new Event('change'));
+            }
+        });
+        els.layersList.appendChild(li);
+    }
+}
+
+function setAllLayers(visible) {
+    if (!state.layers) return;
+    for (const layer of state.layers) layer.visible = visible;
+    for (const cb of els.layersList.querySelectorAll('input[type="checkbox"]')) cb.checked = visible;
+    state.viewport?.draw();
+}
+
+// Mouse → world coords using the inverse of the viewport transform applied in
+// render.js. Same math as the wheel zoom handler in attachViewportControls.
+els.canvas.addEventListener('mousemove', (e) => {
+    if (!state.viewport) return;
+    const rect = els.canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const wx = (mx - state.viewport.tx) / state.viewport.scale;
+    const wy = (state.viewport.ty - my) / state.viewport.scale;
+    els.cursorCoords.textContent = `X: ${wx.toFixed(2)}  Y: ${wy.toFixed(2)}`;
+});
+els.canvas.addEventListener('mouseleave', () => {
+    els.cursorCoords.textContent = '';
+    state.measure.cursor = null;
+    if (state.measure.active) state.viewport?.draw();
+});
+
+// ─── Measurement tool ──────────────────────────────────────────────────────
+
+els.measureBtn.addEventListener('click', () => toggleMeasure());
+window.addEventListener('keydown', (e) => {
+    if (!state.viewport) return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMeasure(); }
+    if (e.key === 'Escape' && state.measure.active) { e.preventDefault(); endMeasure(); }
+});
+
+els.canvas.addEventListener('click', (e) => {
+    if (!state.measure.active || !state.viewport) return;
+    const p = screenToWorld(e.clientX, e.clientY);
+    if (!p) return;
+    state.measure.points.push(p);
+    updateMeasureReadout();
+    state.viewport.draw();
+});
+
+els.canvas.addEventListener('mousemove', (e) => {
+    if (!state.measure.active || !state.viewport) return;
+    state.measure.cursor = screenToWorld(e.clientX, e.clientY);
+    state.viewport.draw();
+});
+
+function screenToWorld(clientX, clientY) {
+    const rect = els.canvas.getBoundingClientRect();
+    const mx = clientX - rect.left;
+    const my = clientY - rect.top;
+    return [
+        (mx - state.viewport.tx) / state.viewport.scale,
+        (state.viewport.ty - my) / state.viewport.scale,
+    ];
+}
+
+function toggleMeasure() {
+    if (state.measure.active) endMeasure();
+    else startMeasure();
+}
+
+function startMeasure() {
+    state.measure.active = true;
+    state.measure.points = [];
+    state.measure.cursor = null;
+    els.measureBtn.classList.add('active');
+    els.canvasSection.classList.add('measure-mode');
+    els.measureReadout.hidden = false;
+    els.measureReadout.textContent = '點擊累積點;ESC 或再次點擊「量測」結束';
+    if (state.viewport) {
+        state.viewport.overlay = drawMeasureOverlay;
+        state.viewport.draw();
+    }
+}
+
+function endMeasure() {
+    state.measure.active = false;
+    state.measure.points = [];
+    state.measure.cursor = null;
+    els.measureBtn.classList.remove('active');
+    els.canvasSection.classList.remove('measure-mode');
+    els.measureReadout.hidden = true;
+    if (state.viewport) {
+        state.viewport.overlay = null;
+        state.viewport.draw();
+    }
+}
+
+function updateMeasureReadout() {
+    const pts = state.measure.points;
+    if (pts.length < 2) {
+        els.measureReadout.textContent = `已選 ${pts.length} 點;再點 ${2 - pts.length} 點開始量測`;
+        return;
+    }
+    let perimeter = 0;
+    for (let i = 1; i < pts.length; i++) {
+        perimeter += Math.hypot(pts[i][0] - pts[i-1][0], pts[i][1] - pts[i-1][1]);
+    }
+    if (pts.length === 2) {
+        els.measureReadout.textContent = `距離: ${perimeter.toFixed(3)}`;
+        return;
+    }
+    // Closed polygon: shoelace area
+    let area = 0;
+    for (let i = 0; i < pts.length; i++) {
+        const [x1, y1] = pts[i];
+        const [x2, y2] = pts[(i + 1) % pts.length];
+        area += x1 * y2 - x2 * y1;
+        if (i < pts.length - 1) continue;
+        perimeter += Math.hypot(x2 - x1, y2 - y1);  // closing edge
+    }
+    area = Math.abs(area) / 2;
+    els.measureReadout.textContent = `周長: ${perimeter.toFixed(3)} · 面積: ${area.toFixed(3)}`;
+}
+
+// Overlay is invoked by render.js after the entity pass; the ctx still has the
+// world-space transform applied, so all measurements draw in DWG coordinates.
+function drawMeasureOverlay(ctx, vp, dpr) {
+    const pts = state.measure.points;
+    const cursor = state.measure.cursor;
+    if (pts.length === 0 && !cursor) return;
+
+    const px = 1 / vp.scale;  // 1 CSS pixel in world units
+    ctx.save();
+    ctx.strokeStyle = '#ff9f43';
+    ctx.fillStyle = '#ff9f43';
+    ctx.lineWidth = 1.5 * px;
+    ctx.setLineDash([4 * px, 3 * px]);
+
+    if (pts.length > 0) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        if (cursor) ctx.lineTo(cursor[0], cursor[1]);
+        else if (pts.length >= 3) ctx.lineTo(pts[0][0], pts[0][1]);
+        ctx.stroke();
+    }
+
+    ctx.setLineDash([]);
+    for (const [x, y] of pts) {
+        ctx.beginPath();
+        ctx.arc(x, y, 4 * px, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    if (cursor) {
+        ctx.beginPath();
+        ctx.arc(cursor[0], cursor[1], 3 * px, 0, Math.PI * 2);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
 async function startUpload(file) {
     resetState();
+    state.lastFileName = file.name;
     showScreen('parsing');
     els.progressFill.style.width = '0%';
     els.phaseText.textContent = '上傳中…';
@@ -146,9 +442,42 @@ function subscribeEvents(jobId) {
 
     es.onerror = () => {
         if (es.readyState === EventSource.CLOSED) {
-            showError('與伺服器連線中斷,請重試。');
+            // SSE definitively closed (not just reconnecting) — fall back to
+            // polling rather than failing the request. Cloudflare Tunnel cold
+            // restarts and similar intermediaries hit this path.
+            es.close();
+            state.eventSource = null;
+            startPollingFallback(jobId);
         }
     };
+}
+
+function startPollingFallback(jobId) {
+    if (state.pollTimer) return;
+    els.phaseText.textContent = '連線中斷,改用輪詢…';
+    state.pollTimer = setInterval(async () => {
+        let res;
+        try {
+            res = await fetch(`/api/jobs/${jobId}`);
+        } catch (e) {
+            return;  // transient network error; next tick retries
+        }
+        if (!res.ok) return;
+        const job = await res.json();
+        if (job.progress != null) {
+            els.progressFill.style.width = `${Math.round(job.progress * 100)}%`;
+            els.phaseText.textContent = phaseLabel(job.phase) ?? '輪詢中…';
+        }
+        if (job.status === 'succeeded') {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            await loadAndRender(job.result?.url ?? `/api/jobs/${jobId}/result`);
+        } else if (job.status === 'failed') {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            showError(job.error?.message ?? '解析失敗', job.error?.code);
+        }
+    }, 2000);
 }
 
 async function loadAndRender(resultUrl) {
@@ -167,6 +496,67 @@ async function loadAndRender(resultUrl) {
     state.viewport = renderDocument(els.canvas, doc);
     attachViewportControls(els.canvas, state.viewport, () => state.viewport.draw());
     els.entityCount.textContent = `entities: ${doc.entities.length} · blocks: ${Object.keys(doc.blocks).length} · layers: ${doc.layers.length}`;
+    updateSkippedChip(doc.skipped);
+    renderLayersPanel(doc.layers);
+    els.layersPanel.hidden = true;
+    state.entityIndex = buildEntityIndex(doc);  // hidden by default — user opens with button or L
+
+    // Persist to recents — resultUrl is /api/jobs/{id}/result, extract the id.
+    const match = String(resultUrl).match(/\/api\/jobs\/([^/]+)\/result/);
+    if (match) rememberRecent(match[1], state.lastFileName ?? 'unknown.dwg');
+}
+
+// Why each skipped type is skipped. Keep in sync with docs/05 §1.2 / §1.3.
+const SKIP_REASON = {
+    Solid3D: 'ACIS 3D 實體 — 開源生態無法解析(見 docs/06)',
+    Region: 'ACIS 區域 — 同 Solid3D',
+    CadBody: 'ACIS body — 同 Solid3D',
+    MultiLeader: '多重引線 — 尚未實作(W4.4 規劃中)',
+    Tolerance: '幾何公差 — 尚未實作(W4.2 規劃中)',
+    DimensionLinear: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    DimensionAligned: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    DimensionAngular2Line: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    DimensionAngular3Pt: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    DimensionDiameter: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    DimensionRadius: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    DimensionOrdinate: '無 cached block 的 dim — 罕見(W4.3 規劃中)',
+    RasterImage: '點陣圖 — 尚未實作(W4.7 規劃中)',
+    PdfUnderlay: 'PDF 底圖 — 需引入 PDF 渲染器',
+    Ole2Frame: 'OLE 嵌入物件(Word/Excel)— 不打算支援',
+    Shape: 'SHX 字型 shape — 不打算支援',
+    ProxyEntity: '第三方 OEM 物件 — 無 schema 可解',
+    UnknownEntity: '解析失敗的 entity — 定義上不可解',
+    Wall: 'AEC Architecture 物件 — 評估中(W4.5 probe)',
+};
+
+function reasonFor(type) {
+    return SKIP_REASON[type] ?? '未支援的型別';
+}
+
+function updateSkippedChip(skipped) {
+    const entries = Object.entries(skipped ?? {})
+        .sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((s, [, n]) => s + n, 0);
+    if (total === 0) {
+        els.skippedCount.hidden = true;
+        els.skippedCount.title = '';
+        return;
+    }
+    els.skippedCount.hidden = false;
+
+    if (entries.length === 1) {
+        const [type, count] = entries[0];
+        els.skippedCount.textContent = `⚠ 略過 ${count} 個 ${type}`;
+    } else {
+        const [topType, topCount] = entries[0];
+        els.skippedCount.textContent = total === topCount
+            ? `⚠ 略過 ${total} 個 ${topType}`
+            : `⚠ 略過 ${total} 個 entity(主要 ${topType}×${topCount},另 ${entries.length - 1} 種)`;
+    }
+
+    els.skippedCount.title = entries
+        .map(([k, v]) => `${k} × ${v} — ${reasonFor(k)}`)
+        .join('\n');
 }
 
 function resizeCanvasToWindow() {
@@ -203,4 +593,404 @@ function showError(message, code) {
     showScreen('error');
 }
 
+// ─── Export current viewport as PNG ────────────────────────────────────────
+
+els.exportPngBtn.addEventListener('click', exportPng);
+
+function exportPng() {
+    if (!state.viewport) return;
+    els.canvas.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+        const base = (state.lastFileName ?? 'view').replace(/\.dwg$/i, '');
+        a.href = url;
+        a.download = `${base}_${stamp}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+    }, 'image/png');
+}
+
+// ─── Search panel ──────────────────────────────────────────────────────────
+
+els.searchBtn.addEventListener('click', () => toggleSearch());
+els.searchCloseBtn.addEventListener('click', () => toggleSearch(false));
+els.searchInput.addEventListener('input', () => runSearch(els.searchInput.value));
+
+window.addEventListener('keydown', (e) => {
+    if (!state.viewport) return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
+        if (e.key === 'Escape' && e.target === els.searchInput) {
+            els.searchInput.blur();
+            toggleSearch(false);
+        }
+        return;
+    }
+    if (e.key === '/') {
+        e.preventDefault();
+        toggleSearch(true);
+    }
+});
+
+function toggleSearch(force) {
+    const open = force ?? els.searchPanel.hidden;
+    els.searchPanel.hidden = !open;
+    if (open) {
+        els.searchInput.focus();
+        els.searchInput.select();
+    }
+}
+
+function runSearch(query) {
+    const q = query.trim().toLowerCase();
+    els.searchResults.innerHTML = '';
+    if (!q || !state.entityIndex) {
+        els.searchCount.textContent = q ? '0 個結果' : '輸入關鍵字…';
+        return;
+    }
+    const matches = [];
+    for (const item of state.entityIndex) {
+        const text = entitySearchText(item.ent);
+        if (text.includes(q)) matches.push(item);
+        if (matches.length >= 200) break;
+    }
+    els.searchCount.textContent = `${matches.length} 個結果${matches.length >= 200 ? '(已截斷)' : ''}`;
+    for (const m of matches) renderSearchResult(m);
+}
+
+function entitySearchText(ent) {
+    const parts = [ent.type, ent.layer];
+    if (ent.value) parts.push(ent.value);
+    if (ent.plainText) parts.push(ent.plainText);
+    if (ent.blockName) parts.push(ent.blockName);
+    if (ent.patternName) parts.push(ent.patternName);
+    return parts.join(' ').toLowerCase();
+}
+
+function renderSearchResult({ ent, bbox }) {
+    const li = document.createElement('li');
+    const head = document.createElement('div');
+    head.innerHTML = `<span class="search-result-type">${ent.type}</span><span class="search-result-layer">${escapeHtml(ent.layer)}</span>`;
+    const summary = document.createElement('div');
+    summary.className = 'search-result-summary';
+    summary.textContent = ent.value ?? ent.plainText ?? ent.blockName ?? ent.patternName ?? '—';
+    li.append(head, summary);
+    li.addEventListener('click', () => zoomToBbox(bbox));
+    els.searchResults.appendChild(li);
+}
+
+function zoomToBbox(bbox) {
+    if (!bbox || !state.viewport) return;
+    const w = els.canvas.clientWidth, h = els.canvas.clientHeight;
+    const dx = (bbox[2] - bbox[0]) || 1;
+    const dy = (bbox[3] - bbox[1]) || 1;
+    const padding = 1.5;  // 1.5x bbox = comfortable framing around the hit
+    state.viewport.scale = Math.min(w / (dx * padding), h / (dy * padding));
+    const cx = (bbox[0] + bbox[2]) / 2;
+    const cy = (bbox[1] + bbox[3]) / 2;
+    state.viewport.tx = w / 2 - cx * state.viewport.scale;
+    state.viewport.ty = h / 2 + cy * state.viewport.scale;
+    state.viewport.draw();
+}
+
+// ─── Entity hover tooltip ──────────────────────────────────────────────────
+
+// Pre-compute axis-aligned bboxes once per document load so mousemove can do
+// a linear scan without re-measuring entities every frame. INSERT entities
+// resolve to their referenced block's bbox transformed by position/scale —
+// block bbox itself is cached separately.
+function buildEntityIndex(doc) {
+    const blockBboxCache = new Map();
+    function blockBbox(blockName) {
+        if (blockBboxCache.has(blockName)) return blockBboxCache.get(blockName);
+        const block = doc.blocks?.[blockName];
+        if (!block) { blockBboxCache.set(blockName, null); return null; }
+        const bb = unionBboxes(block.entities.map(e => entityBbox(e, blockBbox)));
+        blockBboxCache.set(blockName, bb);
+        return bb;
+    }
+    return doc.entities.map(e => ({ ent: e, bbox: entityBbox(e, blockBbox) }))
+        .filter(it => it.bbox);
+}
+
+function entityBbox(ent, resolveBlock) {
+    switch (ent.type) {
+        case 'line':    return pointsBbox([ent.start, ent.end]);
+        case 'point':   return pointsBbox([ent.position]);
+        case 'circle':  return [ent.center[0] - ent.radius, ent.center[1] - ent.radius,
+                                ent.center[0] + ent.radius, ent.center[1] + ent.radius];
+        case 'arc':     return [ent.center[0] - ent.radius, ent.center[1] - ent.radius,
+                                ent.center[0] + ent.radius, ent.center[1] + ent.radius];
+        case 'ellipse': {
+            const r = Math.hypot(ent.majorAxis[0], ent.majorAxis[1]);
+            return [ent.center[0] - r, ent.center[1] - r,
+                    ent.center[0] + r, ent.center[1] + r];
+        }
+        case 'polyline':
+        case 'spline': {
+            const pts = ent.vertices ? ent.vertices.map(v => v.point) : (ent.points ?? []);
+            return pointsBbox(pts);
+        }
+        case 'solid2d': return pointsBbox(ent.corners ?? []);
+        case 'hatch': {
+            const all = [];
+            for (const loop of ent.loops ?? []) for (const p of loop.points ?? []) all.push(p);
+            return pointsBbox(all);
+        }
+        case 'leader':  return pointsBbox(ent.vertices ?? []);
+        case 'text':
+        case 'mtext': {
+            const h = Math.max(ent.height ?? 1, 0.1);
+            const w = (ent.value?.length ?? ent.plainText?.length ?? 0) * h * 0.6;
+            return [ent.position[0], ent.position[1], ent.position[0] + w, ent.position[1] + h];
+        }
+        case 'insert': {
+            const inner = resolveBlock?.(ent.blockName);
+            if (!inner) {
+                // Best-effort fallback if block missing.
+                return [ent.position[0] - 1, ent.position[1] - 1,
+                        ent.position[0] + 1, ent.position[1] + 1];
+            }
+            const [sx, sy] = ent.scale ?? [1, 1, 1];
+            const rot = (ent.rotation ?? 0) * Math.PI / 180;
+            const cos = Math.cos(rot), sin = Math.sin(rot);
+            // Transform the 4 block-bbox corners and take their AABB.
+            const corners = [
+                [inner[0], inner[1]], [inner[2], inner[1]],
+                [inner[2], inner[3]], [inner[0], inner[3]],
+            ];
+            const transformed = corners.map(([x, y]) => [
+                ent.position[0] + (x * sx) * cos - (y * sy) * sin,
+                ent.position[1] + (x * sx) * sin + (y * sy) * cos,
+            ]);
+            return pointsBbox(transformed);
+        }
+        default: return null;
+    }
+}
+
+function pointsBbox(pts) {
+    if (!pts || pts.length === 0) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of pts) {
+        if (!p) continue;
+        if (p[0] < minX) minX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] > maxY) maxY = p[1];
+    }
+    if (!isFinite(minX)) return null;
+    return [minX, minY, maxX, maxY];
+}
+
+function unionBboxes(arr) {
+    let result = null;
+    for (const b of arr) {
+        if (!b) continue;
+        if (!result) result = [...b];
+        else {
+            if (b[0] < result[0]) result[0] = b[0];
+            if (b[1] < result[1]) result[1] = b[1];
+            if (b[2] > result[2]) result[2] = b[2];
+            if (b[3] > result[3]) result[3] = b[3];
+        }
+    }
+    return result;
+}
+
+function pickEntityAt(worldX, worldY) {
+    if (!state.entityIndex) return null;
+    // Pick the smallest-bbox candidate (tightest hit) so overlapping entities
+    // resolve to the most specific one.
+    let best = null;
+    let bestArea = Infinity;
+    for (const { ent, bbox } of state.entityIndex) {
+        if (worldX < bbox[0] || worldX > bbox[2] || worldY < bbox[1] || worldY > bbox[3]) continue;
+        const area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]);
+        if (area < bestArea) { bestArea = area; best = ent; }
+    }
+    return best;
+}
+
+function showEntityTooltip(ent, screenX, screenY) {
+    if (!ent) { els.entityTooltip.hidden = true; return; }
+    const layer = state.layers?.find(l => l.name === ent.layer);
+    const color = ent.color ?? layer?.color ?? '#cccccc';
+    const rows = [`<div class="tt-type">${ent.type}</div>`];
+    rows.push(rowHtml('layer', ent.layer));
+    rows.push(rowHtml('color', color));
+    for (const [k, v] of typeSpecificRows(ent)) rows.push(rowHtml(k, v));
+    els.entityTooltip.innerHTML = rows.join('');
+    els.entityTooltip.hidden = false;
+    // Position relative to canvas section, biased so it doesn't clip on edges.
+    const rect = els.canvas.getBoundingClientRect();
+    let x = screenX - rect.left + 16;
+    let y = screenY - rect.top + 16;
+    const tt = els.entityTooltip.getBoundingClientRect();
+    if (x + tt.width > rect.width) x = screenX - rect.left - tt.width - 16;
+    if (y + tt.height > rect.height) y = screenY - rect.top - tt.height - 16;
+    els.entityTooltip.style.left = `${x}px`;
+    els.entityTooltip.style.top = `${y}px`;
+}
+
+function rowHtml(key, value) {
+    return `<div class="tt-row"><span class="tt-key">${key}</span><span class="tt-val">${escapeHtml(String(value))}</span></div>`;
+}
+
+function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
+function typeSpecificRows(ent) {
+    const fmt2 = ([x, y]) => `(${x.toFixed(2)}, ${y.toFixed(2)})`;
+    switch (ent.type) {
+        case 'line':
+            return [['start', fmt2(ent.start)], ['end', fmt2(ent.end)],
+                    ['length', Math.hypot(ent.end[0]-ent.start[0], ent.end[1]-ent.start[1]).toFixed(3)]];
+        case 'circle': return [['center', fmt2(ent.center)], ['radius', ent.radius.toFixed(3)]];
+        case 'arc':    return [['center', fmt2(ent.center)], ['radius', ent.radius.toFixed(3)],
+                               ['start', `${ent.startAngle.toFixed(1)}°`], ['end', `${ent.endAngle.toFixed(1)}°`]];
+        case 'ellipse': return [['center', fmt2(ent.center)], ['ratio', ent.ratio.toFixed(3)]];
+        case 'text':   return [['value', truncate(ent.value, 40)], ['position', fmt2(ent.position)],
+                               ['height', ent.height.toFixed(3)]];
+        case 'mtext':  return [['value', truncate(ent.plainText, 40)], ['position', fmt2(ent.position)],
+                               ['height', ent.height.toFixed(3)]];
+        case 'point':  return [['position', fmt2(ent.position)]];
+        case 'insert': return [['block', ent.blockName], ['position', fmt2(ent.position)],
+                               ['rotation', `${ent.rotation.toFixed(1)}°`]];
+        case 'polyline': return [['vertices', ent.vertices?.length ?? 0],
+                                 ['closed', ent.closed ? 'true' : 'false']];
+        case 'spline': return [['points', ent.points?.length ?? 0]];
+        case 'solid2d': return [['corners', ent.corners?.length ?? 0]];
+        case 'hatch':  return [['loops', ent.loops?.length ?? 0], ['solid', ent.isSolid ? 'true' : 'false']];
+        case 'leader': return [['vertices', ent.vertices?.length ?? 0], ['arrow', ent.hasArrow ? 'true' : 'false']];
+        default: return [];
+    }
+}
+
+function truncate(s, n) {
+    if (!s) return '';
+    return s.length > n ? s.slice(0, n) + '…' : s;
+}
+
+// Throttled hover dispatch. rAF cap ensures we don't run hit-test more than
+// once per browser frame even if mousemove fires faster.
+let hoverPending = false;
+let hoverLastEvent = null;
+let hoverLastEntity = null;
+
+els.canvas.addEventListener('mousemove', (e) => {
+    if (state.measure.active || !state.viewport || !state.entityIndex) return;
+    hoverLastEvent = e;
+    if (hoverPending) return;
+    hoverPending = true;
+    requestAnimationFrame(() => {
+        hoverPending = false;
+        const ev = hoverLastEvent;
+        if (!ev || !state.entityIndex) return;
+        const p = screenToWorld(ev.clientX, ev.clientY);
+        const ent = pickEntityAt(p[0], p[1]);
+        if (ent !== hoverLastEntity) hoverLastEntity = ent;
+        showEntityTooltip(ent, ev.clientX, ev.clientY);
+    });
+});
+
+els.canvas.addEventListener('mouseleave', () => {
+    hoverLastEntity = null;
+    els.entityTooltip.hidden = true;
+});
+
+// ─── Recent uploads (localStorage) ─────────────────────────────────────────
+
+const RECENT_KEY = 'dwgviewer.recent.v1';
+const MAX_RECENT = 8;
+
+function getRecents() {
+    try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); }
+    catch { return []; }
+}
+
+function saveRecents(list) {
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); }
+    catch { /* quota / private mode */ }
+}
+
+function rememberRecent(jobId, fileName) {
+    if (!jobId) return;
+    const list = getRecents();
+    // Dedupe by jobId — same parse re-rendered shouldn't push a new entry.
+    const filtered = list.filter(r => r.jobId !== jobId);
+    filtered.unshift({ jobId, fileName, time: Date.now() });
+    if (filtered.length > MAX_RECENT) filtered.length = MAX_RECENT;
+    saveRecents(filtered);
+}
+
+function dropRecent(jobId) {
+    saveRecents(getRecents().filter(r => r.jobId !== jobId));
+}
+
+function renderRecentUploads() {
+    const list = getRecents();
+    els.recentUploads.innerHTML = '';
+    if (list.length === 0) {
+        els.recentUploads.hidden = true;
+        return;
+    }
+    els.recentUploads.hidden = false;
+    const header = document.createElement('div');
+    header.className = 'recent-header';
+    header.textContent = '最近上傳';
+    els.recentUploads.appendChild(header);
+    for (const r of list) {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'recent-item';
+        item.title = `重新檢視:${r.fileName}`;
+        const name = document.createElement('span');
+        name.className = 'recent-name';
+        name.textContent = r.fileName;
+        const time = document.createElement('span');
+        time.className = 'recent-time';
+        time.textContent = formatRecentTime(r.time);
+        item.append(name, time);
+        item.addEventListener('click', () => reopenRecent(r));
+        els.recentUploads.appendChild(item);
+    }
+}
+
+function formatRecentTime(ts) {
+    const diff = Date.now() - ts;
+    if (diff < 60_000) return '剛剛';
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分鐘前`;
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小時前`;
+    return `${Math.floor(diff / 86_400_000)} 天前`;
+}
+
+async function reopenRecent(recent) {
+    // Job state on server may have been TTL-purged; try fetching the result
+    // directly. If it 404s, drop this entry and let user re-upload.
+    try {
+        const res = await fetch(`/api/jobs/${recent.jobId}/result`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const doc = await res.json();
+        showScreen('canvas');
+        resizeCanvasToWindow();
+        state.viewport = renderDocument(els.canvas, doc);
+        attachViewportControls(els.canvas, state.viewport, () => state.viewport.draw());
+        els.entityCount.textContent = `entities: ${doc.entities.length} · blocks: ${Object.keys(doc.blocks).length} · layers: ${doc.layers.length}`;
+        updateSkippedChip(doc.skipped);
+        renderLayersPanel(doc.layers);
+        els.layersPanel.hidden = true;
+    } catch {
+        dropRecent(recent.jobId);
+        renderRecentUploads();
+        els.prevalidateMsg.textContent = `「${recent.fileName}」已過期,請重新上傳。`;
+        els.prevalidateMsg.hidden = false;
+    }
+}
+
+renderRecentUploads();
 showScreen('upload');

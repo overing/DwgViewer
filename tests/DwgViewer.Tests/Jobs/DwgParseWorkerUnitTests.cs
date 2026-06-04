@@ -33,7 +33,7 @@ public sealed class DwgParseWorkerUnitTests
             using var sp = BuildScopeFactory(mapper);
             var channel = Channel.CreateUnbounded<DwgJob>();
             var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-                store, bus, NullLogger<DwgParseWorker>.Instance);
+                store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
             await channel.Writer.WriteAsync(new DwgJob(jobId, tempPath, "x.dwg"));
 
@@ -91,7 +91,7 @@ public sealed class DwgParseWorkerUnitTests
             using var sp = BuildScopeFactory(mapper);
             var channel = Channel.CreateUnbounded<DwgJob>();
             var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-                store, bus, NullLogger<DwgParseWorker>.Instance);
+                store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
             await channel.Writer.WriteAsync(new DwgJob(jobId, tempPath, "x.dwg"));
 
@@ -137,7 +137,7 @@ public sealed class DwgParseWorkerUnitTests
         using var sp = BuildScopeFactory(mapper);
         var channel = Channel.CreateUnbounded<DwgJob>();
         var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-            store, bus, NullLogger<DwgParseWorker>.Instance);
+            store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
         await channel.Writer.WriteAsync(new DwgJob(jobId, tempPath, "x.dwg"));
 
@@ -173,7 +173,7 @@ public sealed class DwgParseWorkerUnitTests
         using var sp = BuildScopeFactory(mapper);
         var channel = Channel.CreateUnbounded<DwgJob>();
         var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-            store, bus, NullLogger<DwgParseWorker>.Instance);
+            store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
         await channel.Writer.WriteAsync(new DwgJob(jobId, tempPath, "x.dwg"));
 
@@ -214,7 +214,7 @@ public sealed class DwgParseWorkerUnitTests
             using var sp = BuildScopeFactory(mapper);
             var channel = Channel.CreateUnbounded<DwgJob>();
             var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-                store, bus, NullLogger<DwgParseWorker>.Instance);
+                store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
             for (int i = 0; i < ids.Count; i++)
                 await channel.Writer.WriteAsync(new DwgJob(ids[i], paths[i], $"x{i}.dwg"));
@@ -268,7 +268,7 @@ public sealed class DwgParseWorkerUnitTests
             using var sp = BuildScopeFactory(mapper);
             var channel = Channel.CreateUnbounded<DwgJob>();
             var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-                store, bus, NullLogger<DwgParseWorker>.Instance);
+                store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
             await channel.Writer.WriteAsync(new DwgJob(jobA, pathA, "a.dwg"));
             await channel.Writer.WriteAsync(new DwgJob(jobB, pathB, "b.dwg"));
@@ -321,7 +321,7 @@ public sealed class DwgParseWorkerUnitTests
             using var sp = BuildScopeFactory(mapper);
             var channel = Channel.CreateUnbounded<DwgJob>();
             var worker = new DwgParseWorker(channel.Reader, sp.GetRequiredService<IServiceScopeFactory>(),
-                store, bus, NullLogger<DwgParseWorker>.Instance);
+                store, bus, new InMemoryJobCache(), NullLogger<DwgParseWorker>.Instance);
 
             await channel.Writer.WriteAsync(new DwgJob(jobId, tempPath, "x.dwg"));
 

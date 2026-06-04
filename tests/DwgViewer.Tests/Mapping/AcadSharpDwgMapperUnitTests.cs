@@ -256,6 +256,20 @@ public sealed class AcadSharpDwgMapperUnitTests
             .GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(target, value);
 
+    [Theory(DisplayName = "ToLineWeightHundredthsMm:by-ref / Default / ByDIPs → null;具體值 → underlying int")]
+    [InlineData(LineWeightType.ByLayer, null)]
+    [InlineData(LineWeightType.ByBlock, null)]
+    [InlineData(LineWeightType.Default, null)]
+    [InlineData(LineWeightType.ByDIPs, null)]
+    [InlineData(LineWeightType.W0, 0)]
+    [InlineData(LineWeightType.W25, 25)]
+    [InlineData(LineWeightType.W50, 50)]
+    [InlineData(LineWeightType.W211, 211)]
+    public void ToLineWeightHundredthsMm_MapsExpected(LineWeightType lw, int? expected)
+    {
+        Assert.Equal(expected, AcadSharpDwgMapper.ToLineWeightHundredthsMm(lw));
+    }
+
     [Fact(DisplayName = "MapLayer:Frozen flag → Visible=false")]
     public void MapLayer_FrozenFlag_HidesLayer()
     {
@@ -403,6 +417,417 @@ public sealed class AcadSharpDwgMapperUnitTests
 
         Assert.Equal(new[] { 0.0, 0.0 }, bb.Min);
         Assert.Equal(new[] { 0.0, 0.0 }, bb.Max);
+    }
+
+    #endregion
+
+    #region §6.7 Wave 1–3:行為契約(Skipped 統計、attribute 展開、dimension fallback)
+
+    [Fact(DisplayName = "Map:架構樣本的 Solid3D → Skipped 統計含 Solid3D(ACIS 黑箱契約)")]
+    public void Map_VisualizationSample_RecordsSolid3DInSkipped()
+    {
+        // Solid3D 是經 spike 證實 ACadSharp 無法解析的 ACIS body;這是目前唯一
+        // 「保證會出現在 Skipped」的型別,作為對外契約鎖定。前端 chip 仰賴此欄位
+        // 才能顯示「⚠ 略過 N 個 Solid3D」並提示使用者「無法解析 ACIS」。
+        SkipIfMissing(SampleDwg.CondominiumSkylight);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.CondominiumSkylight, NoOpProgress());
+
+        Assert.True(dto.Skipped.TryGetValue("Solid3D", out var count),
+            "Skipped 應包含 Solid3D 型別計數");
+        Assert.True(count > 0, $"Skipped[Solid3D] 應 > 0,實際 = {count}");
+    }
+
+    [Fact(DisplayName = "Map:blocks_and_tables 樣本 → Skipped 不含已支援型別")]
+    public void Map_SupportedTypes_DoNotAppearInSkipped()
+    {
+        // 反向驗證:已實作支援的型別不應出現在 Skipped 中,避免 mapper switch 遺漏。
+        // 新型別加進支援清單時,**此處 supportedKeys 必須同步擴充**(見 docs/04 §6.7 維護指引)。
+        SkipIfMissing(SampleDwg.BlocksAndTablesMetric);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.BlocksAndTablesMetric, NoOpProgress());
+
+        string[] supportedKeys = {
+            // MVP
+            nameof(Line), nameof(Circle), nameof(Arc), nameof(Ellipse), nameof(Point),
+            nameof(LwPolyline), nameof(MText), nameof(TextEntity), nameof(Insert),
+            // Wave 1
+            nameof(Polyline2D), nameof(Polyline3D), nameof(Spline), nameof(Solid),
+            // Wave 2
+            nameof(Hatch), nameof(Leader), nameof(Face3D),
+            // Wave 3
+            nameof(MLine), nameof(XLine), nameof(Ray), nameof(Wipeout), nameof(Viewport),
+            // Wave 4
+            nameof(MultiLeader), nameof(Tolerance),
+            "Wall",  // ACadSharp.Entities.AecObjects.Wall
+            nameof(RasterImage),
+        };
+        foreach (var key in supportedKeys)
+        {
+            Assert.False(dto.Skipped.ContainsKey(key),
+                $"已支援的 {key} 不應出現在 Skipped 統計中");
+        }
+    }
+
+    [Fact(DisplayName = "Map:架構樣本的 MultiLeader → 不應出現在 Skipped(W4.4 已支援)")]
+    public void Map_ArchitecturalSample_MultiLeaderIsSupported()
+    {
+        // W4.4 後 MultiLeader 走 ContextData.LeaderRoots 展開,不再進 Skipped。
+        // 樣本含 72 個 MultiLeader,若 mapper 退化,Skipped 會立刻被注意到。
+        SkipIfMissing(SampleDwg.ArchitecturalMultileaders);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.ArchitecturalMultileaders, NoOpProgress());
+
+        Assert.False(dto.Skipped.ContainsKey(nameof(MultiLeader)),
+            "MultiLeader 在 W4.4 後不應出現在 Skipped");
+    }
+
+    [Fact(DisplayName = "Map:blocks_and_tables Insert.Attributes → 展開為頂層 TextDto")]
+    public void Map_BlocksAndTables_ExpandsInsertAttributesToTopLevelTextDtos()
+    {
+        // blocks_and_tables_metric 含 240 個 AttributeDefinition + 大量 INSERT 攜帶
+        // attribute 實例;後者本不在 doc.Entities 內,需要靠 EmitEntityWithAttachments
+        // 額外展開。若展開邏輯壞掉,TextDto 數量會明顯偏低(只剩純文字標籤)。
+        SkipIfMissing(SampleDwg.BlocksAndTablesMetric);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.BlocksAndTablesMetric, NoOpProgress());
+
+        var textCount = dto.Entities.OfType<TextDto>().Count();
+        // BlocksAndTables 內 TextEntity 直接出現約 18 個,attribute 至少貢獻數十個;
+        // 取保守下界 50 兼容 ACadSharp 版本漂移。
+        Assert.True(textCount >= 50,
+            $"預期 attribute 展開後 TextDto 數量 ≥ 50,實際 = {textCount}");
+    }
+
+    [Fact(DisplayName = "MapDimensionAsInsert:Block 為 null → 回 null(計入 Skipped)")]
+    public void MapDimensionAsInsert_NullBlock_ReturnsNull()
+    {
+        // ACadSharp 對部分 dim 物件其 Block 可能尚未 cached(transient state);
+        // 此情況下 fallback 失效,mapper 必須回 null 才能被計入 Skipped 統計,
+        // 否則會 emit 一個 BlockName 為 "" 的 InsertDto 污染輸出。
+        var dim = new DimensionLinear { Layer = new Layer("L") };
+        // 透過 reflection 把 Block 強塞為 null(public setter 拒絕 null 為 by-design 保護)
+        SetPrivateField(dim, "_block", null);
+
+        var dto = AcadSharpDwgMapper.MapDimensionAsInsert(dim);
+
+        Assert.Null(dto);
+    }
+
+    [Fact(DisplayName = "MapDimensionAsInsert:Block 非 null → InsertDto 帶 origin / unit scale")]
+    public void MapDimensionAsInsert_WithBlock_EmitsInsertAtOriginWithUnitScale()
+    {
+        var dim = new DimensionLinear
+        {
+            Layer = new Layer("L"),
+            Block = new BlockRecord("*D1"),
+        };
+
+        var dto = AcadSharpDwgMapper.MapDimensionAsInsert(dim);
+
+        Assert.NotNull(dto);
+        Assert.Equal("*D1", dto!.BlockName);
+        Assert.Equal(new[] { 0.0, 0.0 }, dto.Position);
+        Assert.Equal(new[] { 1.0, 1.0, 1.0 }, dto.Scale);
+        Assert.Equal(0.0, dto.Rotation);
+    }
+
+    #endregion
+
+    #region §6.8 Wave 1–3:演算法分支(internal helper 直測)
+
+    [Fact(DisplayName = "MapSpline:FitPoints ≥ 2 → 用 FitPoints 折線")]
+    public void MapSpline_FitPointsPresent_UsesFitPoints()
+    {
+        var spline = new Spline { Layer = new Layer("L") };
+        spline.FitPoints.Add(new XYZ(0, 0, 0));
+        spline.FitPoints.Add(new XYZ(10, 5, 0));
+        spline.FitPoints.Add(new XYZ(20, 0, 0));
+        // ControlPoints 完全不同的座標 — 若 mapper 誤走 ControlPoints,測試會抓到
+        spline.ControlPoints.Add(new XYZ(-100, -100, 0));
+
+        var dto = AcadSharpDwgMapper.MapSpline(spline);
+
+        Assert.Equal(3, dto.Points.Count);
+        Assert.Equal(new[] { 0.0, 0.0 }, dto.Points[0]);
+        Assert.Equal(new[] { 10.0, 5.0 }, dto.Points[1]);
+        Assert.Equal(new[] { 20.0, 0.0 }, dto.Points[2]);
+    }
+
+    [Fact(DisplayName = "MapSpline:FitPoints < 2 → fallback ControlPoints")]
+    public void MapSpline_FitPointsInsufficient_FallsBackToControlPoints()
+    {
+        var spline = new Spline { Layer = new Layer("L") };
+        // FitPoints 僅 1 點,不足以畫線 → fallback
+        spline.FitPoints.Add(new XYZ(99, 99, 0));
+        spline.ControlPoints.Add(new XYZ(0, 0, 0));
+        spline.ControlPoints.Add(new XYZ(5, 5, 0));
+
+        var dto = AcadSharpDwgMapper.MapSpline(spline);
+
+        Assert.Equal(2, dto.Points.Count);
+        Assert.Equal(new[] { 0.0, 0.0 }, dto.Points[0]);
+        Assert.Equal(new[] { 5.0, 5.0 }, dto.Points[1]);
+    }
+
+    [Fact(DisplayName = "MapFace3D:4 角互異 → 4 vertex closed polyline")]
+    public void MapFace3D_FourDistinctCorners_EmitsQuad()
+    {
+        var face = new Face3D
+        {
+            Layer = new Layer("L"),
+            FirstCorner = new XYZ(0, 0, 0),
+            SecondCorner = new XYZ(10, 0, 5),
+            ThirdCorner = new XYZ(10, 10, 5),
+            FourthCorner = new XYZ(0, 10, 0),
+        };
+
+        var dto = AcadSharpDwgMapper.MapFace3D(face);
+
+        Assert.True(dto.Closed);
+        Assert.Equal(4, dto.Vertices.Count);
+    }
+
+    [Fact(DisplayName = "MapFace3D:第 4 == 第 3 → 退化為三角形")]
+    public void MapFace3D_DegenerateQuad_EmitsTriangle()
+    {
+        var face = new Face3D
+        {
+            Layer = new Layer("L"),
+            FirstCorner = new XYZ(0, 0, 0),
+            SecondCorner = new XYZ(10, 0, 0),
+            ThirdCorner = new XYZ(5, 10, 0),
+            FourthCorner = new XYZ(5, 10, 0),  // == ThirdCorner
+        };
+
+        var dto = AcadSharpDwgMapper.MapFace3D(face);
+
+        Assert.Equal(3, dto.Vertices.Count);
+    }
+
+    [Fact(DisplayName = "MapXLine:沿 ±Direction 延伸至 InfiniteLineExtent")]
+    public void MapXLine_ExtendsSymmetrically()
+    {
+        var xline = new XLine
+        {
+            Layer = new Layer("L"),
+            FirstPoint = new XYZ(0, 0, 0),
+            Direction = new XYZ(1, 0, 0),
+        };
+
+        var dto = AcadSharpDwgMapper.MapXLine(xline);
+
+        // InfiniteLineExtent 為 100_000(私有常數);用相對值驗證
+        Assert.Equal(-100_000.0, dto.Start[0]);
+        Assert.Equal(100_000.0, dto.End[0]);
+        Assert.Equal(0.0, dto.Start[1]);
+        Assert.Equal(0.0, dto.End[1]);
+    }
+
+    [Fact(DisplayName = "MapRay:從 StartPoint 沿 +Direction 延伸,不往反向")]
+    public void MapRay_ExtendsForwardOnly()
+    {
+        var ray = new Ray
+        {
+            Layer = new Layer("L"),
+            StartPoint = new XYZ(5, 5, 0),
+            Direction = new XYZ(0, 1, 0),
+        };
+
+        var dto = AcadSharpDwgMapper.MapRay(ray);
+
+        Assert.Equal(new[] { 5.0, 5.0 }, dto.Start);
+        Assert.Equal(5.0, dto.End[0]);
+        Assert.Equal(100_005.0, dto.End[1]);
+    }
+
+    [Fact(DisplayName = "MapSolid2D:4 角座標逐一對應 Corners 陣列")]
+    public void MapSolid2D_PreservesBowtieOrder()
+    {
+        // SOLID 用 bowtie 順序儲存(1-2-4-3 才是外輪廓);mapper 不重排,
+        // 由前端 drawSolid2D 負責還原。
+        var solid = new Solid
+        {
+            Layer = new Layer("L"),
+            FirstCorner = new XYZ(0, 0, 0),
+            SecondCorner = new XYZ(10, 0, 0),
+            ThirdCorner = new XYZ(0, 10, 0),     // 注意第 3、4 對調才是視覺輪廓
+            FourthCorner = new XYZ(10, 10, 0),
+        };
+
+        var dto = AcadSharpDwgMapper.MapSolid2D(solid);
+
+        Assert.Equal(4, dto.Corners.Count);
+        Assert.Equal(new[] { 0.0, 0.0 }, dto.Corners[0]);
+        Assert.Equal(new[] { 10.0, 0.0 }, dto.Corners[1]);
+        Assert.Equal(new[] { 0.0, 10.0 }, dto.Corners[2]);
+        Assert.Equal(new[] { 10.0, 10.0 }, dto.Corners[3]);
+    }
+
+    #endregion
+
+    #region §6.9 Wave 1–3:Fixture 黃金測試(新支援型別在真實樣本可被解出)
+
+    [Fact(DisplayName = "Fixture:condominium 樣本 → 解出至少一個 SplineDto")]
+    public void Map_CondominiumSample_YieldsSpline()
+    {
+        // 此檔含 2 個 Spline,是第一波對該樣本唯一能救回的 entity;若失敗代表
+        // mapper switch 漏接 Spline 分支(回歸到只能畫 12 個 entity 的狀態)。
+        SkipIfMissing(SampleDwg.CondominiumSkylight);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.CondominiumSkylight, NoOpProgress());
+
+        var splines = dto.Entities.OfType<SplineDto>().ToList();
+        Assert.NotEmpty(splines);
+        Assert.All(splines, s => Assert.True(s.Points.Count >= 2));
+    }
+
+    [Fact(DisplayName = "Fixture:architectural 樣本 → 解出 Hatch + Dimension fallback + Polyline2D")]
+    public void Map_ArchitecturalSample_YieldsHatchDimensionAndPolyline2D()
+    {
+        // 此檔典型工程圖,綜合驗證第二波三大類:
+        // - HatchDto(boundary 邊線)
+        // - Dimension* fallback 為 InsertDto(BlockName 以 *D 開頭)
+        // - PolylineDto 內含 Polyline2D 轉出(無法區分,但驗證 mapper 沒回退)
+        SkipIfMissing(SampleDwg.ArchitecturalMultileaders);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.ArchitecturalMultileaders, NoOpProgress());
+
+        Assert.NotEmpty(dto.Entities.OfType<HatchDto>());
+
+        var dimInserts = dto.Entities.OfType<InsertDto>()
+            .Where(i => i.BlockName.StartsWith("*D", StringComparison.Ordinal))
+            .ToList();
+        Assert.NotEmpty(dimInserts);
+
+        Assert.NotEmpty(dto.Entities.OfType<PolylineDto>());
+    }
+
+    [Fact(DisplayName = "Fixture:tablet 樣本 → 解出 Solid2D + Face3D 投影 polyline")]
+    public void Map_TabletSample_YieldsSolid2DAndFace3DPolylines()
+    {
+        // tablet.dwg 內含 109 個 Solid + 72 個 Face3D,適合驗 Solid2DDto(填實)
+        // 與 Face3D → PolylineDto(closed 投影)兩條路徑同時跑通。
+        SkipIfMissing(SampleDwg.Tablet);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.Tablet, NoOpProgress());
+
+        Assert.NotEmpty(dto.Entities.OfType<Solid2DDto>());
+
+        // Face3D 投影為 closed PolylineDto,vertex 數 ∈ [3, 4]
+        var face3dPolylines = dto.Entities.OfType<PolylineDto>()
+            .Where(p => p.Closed && p.Vertices.Count is 3 or 4)
+            .ToList();
+        Assert.NotEmpty(face3dPolylines);
+    }
+
+    #endregion
+
+    #region §6.10 Wave 4:純函式 / 黃金測試補強
+
+    [Fact(DisplayName = "MapTolerance:有 Text → 在 InsertionPoint 輸出 TextDto")]
+    public void MapTolerance_WithText_EmitsTextAtInsertionPoint()
+    {
+        var tol = new Tolerance
+        {
+            Layer = new Layer("L"),
+            InsertionPoint = new XYZ(3, 7, 0),
+            Text = "⌖0.05",
+        };
+
+        var dto = AcadSharpDwgMapper.MapTolerance(tol);
+
+        Assert.NotNull(dto);
+        Assert.Equal("⌖0.05", dto!.Value);
+        Assert.Equal(new[] { 3.0, 7.0 }, dto.Position);
+    }
+
+    [Fact(DisplayName = "MapTolerance:Text 為空 → 回 null(計入 Skipped)")]
+    public void MapTolerance_EmptyText_ReturnsNull()
+    {
+        var tol = new Tolerance { Layer = new Layer("L"), Text = "" };
+
+        var dto = AcadSharpDwgMapper.MapTolerance(tol);
+
+        Assert.Null(dto);
+    }
+
+    [Fact(DisplayName = "MapAecWall:有效端點 → 輸出 centerline polyline")]
+    public void MapAecWall_ValidEndpoints_EmitsCenterline()
+    {
+        var wall = new ACadSharp.Entities.AecObjects.Wall
+        {
+            Layer = new Layer("L"),
+            StartPoint = new XYZ(0, 0, 0),
+            EndPoint = new XYZ(100, 50, 0),
+            Width = 6,
+        };
+
+        var dto = AcadSharpDwgMapper.MapAecWall(wall);
+
+        Assert.NotNull(dto);
+        Assert.False(dto!.Closed);
+        Assert.Equal(2, dto.Vertices.Count);
+        Assert.Equal(new[] { 0.0, 0.0 }, dto.Vertices[0].Point);
+        Assert.Equal(new[] { 100.0, 50.0 }, dto.Vertices[1].Point);
+    }
+
+    [Fact(DisplayName = "MapAecWall:起終點重合 → 回 null")]
+    public void MapAecWall_DegenerateEndpoints_ReturnsNull()
+    {
+        var wall = new ACadSharp.Entities.AecObjects.Wall
+        {
+            Layer = new Layer("L"),
+            StartPoint = new XYZ(0, 0, 0),
+            EndPoint = new XYZ(0, 0, 0),
+        };
+
+        var dto = AcadSharpDwgMapper.MapAecWall(wall);
+
+        Assert.Null(dto);
+    }
+
+    [Fact(DisplayName = "TryBuildDimensionFallback:DimensionLinear → 從 First/Second 兩點線")]
+    public void TryBuildDimensionFallback_DimensionLinear_UsesFirstAndSecondPoints()
+    {
+        var dim = new DimensionLinear
+        {
+            Layer = new Layer("L"),
+            FirstPoint = new XYZ(0, 0, 0),
+            SecondPoint = new XYZ(50, 0, 0),
+        };
+
+        var line = AcadSharpDwgMapper.TryBuildDimensionFallback(dim);
+
+        Assert.NotNull(line);
+        Assert.Equal(2, line!.Vertices.Count);
+        Assert.Equal(new[] { 0.0, 0.0 }, line.Vertices[0].Point);
+        Assert.Equal(new[] { 50.0, 0.0 }, line.Vertices[1].Point);
+    }
+
+    [Fact(DisplayName = "Fixture:architectural 樣本 → MultiLeader 已展開為 polyline + text(不再 skip)")]
+    public void Map_ArchitecturalSample_MultiLeaderExpandedToPolylinesAndText()
+    {
+        // W4.4 驗證:MultiLeader 應透過 ContextData.LeaderRoots 展開為多條 polyline,
+        // 並把 TextLabel 輸出為 TextDto;Skipped 不再含 MultiLeader。
+        SkipIfMissing(SampleDwg.ArchitecturalMultileaders);
+        var mapper = new AcadSharpDwgMapper(NullLogger<AcadSharpDwgMapper>.Instance);
+
+        var dto = mapper.Map(SampleDwg.ArchitecturalMultileaders, NoOpProgress());
+
+        Assert.False(dto.Skipped.ContainsKey(nameof(MultiLeader)));
+        // 樣本含 72 個 MultiLeader,但並非每個都有 LeaderRoots.Lines.Points;
+        // 實測展開後新增 ~22 條 polyline(原 Polyline2D 基準 = 10)。
+        // 下界取 20 兼容 ACadSharp 版本漂移。
+        Assert.True(dto.Entities.OfType<PolylineDto>().Count() >= 20,
+            $"預期 MultiLeader 展開後 polyline 數量 ≥ 20,實際 = {dto.Entities.OfType<PolylineDto>().Count()}");
     }
 
     #endregion

@@ -52,7 +52,8 @@ internal sealed class ApiTestFactory : WebApplicationFactory<Program>
             new BoundingBoxDto(new[] { 0.0, 0.0 }, new[] { 1.0, 1.0 })),
         Array.Empty<LayerDto>(),
         new Dictionary<string, BlockDto>(),
-        Array.Empty<EntityDto>());
+        Array.Empty<EntityDto>(),
+        new Dictionary<string, int>());
 
     private static IDwgMapper CreateDefaultMapper()
     {

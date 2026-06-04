@@ -48,6 +48,21 @@ internal static class SampleDwg
         Path.Combine(s_workspaceRoot, "dwg_samples",
             "github-nextgis-dwg_samples", "polyline2d_line_2010.dwg");
 
+    // Multi-entity fixtures used by wave 1–3 coverage tests.
+    public static string CondominiumSkylight =>
+        Path.Combine(s_workspaceRoot, "dwg_samples",
+            "autodesk-support-technical-article",
+            "visualization_-_condominium_with_skylight.dwg");
+
+    public static string ArchitecturalMultileaders =>
+        Path.Combine(s_workspaceRoot, "dwg_samples",
+            "autodesk-support-technical-article",
+            "architectural_-_annotation_scaling_and_multileaders.dwg");
+
+    public static string Tablet =>
+        Path.Combine(s_workspaceRoot, "dwg_samples",
+            "autodesk-support-technical-article", "tablet.dwg");
+
     /// <summary>
     /// Builds a fake DWG body whose first 6 bytes are the given AC version code.
     /// Pads to 64 bytes total so multipart parsing has something to chew on.

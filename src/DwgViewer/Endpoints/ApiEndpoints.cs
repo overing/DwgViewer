@@ -36,6 +36,7 @@ public static class ApiEndpoints
         HttpRequest request,
         ChannelWriter<DwgJob> queue,
         IJobStore store,
+        IJobCache cache,
         ILogger<Program> logger)
     {
         if (!request.HasFormContentType)
@@ -64,9 +65,29 @@ public static class ApiEndpoints
         }
 
         var tempPath = Path.Combine(Path.GetTempPath(), $"dwgviewer-{Guid.NewGuid():N}.dwg");
+        string contentHash;
         await using (var fs = File.Create(tempPath))
+        await using (var input = file.OpenReadStream())
         {
-            await file.CopyToAsync(fs);
+            contentHash = await ComputeSha256HexAsync(input, fs);
+        }
+
+        // Cache hit: same bytes were already parsed successfully — reuse that
+        // jobId and skip the queue entirely. The temp file we just wrote is
+        // redundant (cached result already has the DTO), so drop it.
+        var cachedId = cache.TryGet(contentHash);
+        if (cachedId is { } existingId && store.Get(existingId) is { Status: JobStatus.Succeeded } existing)
+        {
+            TryDelete(tempPath);
+            logger.LogCacheHit(LogLevel.Information, existingId, file.FileName);
+            return Results.Json(BuildCachedPayload(existing), statusCode: StatusCodes.Status202Accepted);
+        }
+        if (cachedId is { } staleId)
+        {
+            // Entry refers to a job that's been purged or is in a non-terminal
+            // state we can't reuse — drop the stale mapping so we don't keep
+            // returning a dead id.
+            cache.Invalidate(contentHash);
         }
 
         var version = TryReadVersion(tempPath);
@@ -98,7 +119,7 @@ public static class ApiEndpoints
             Phase = null,
         });
 
-        await queue.WriteAsync(new DwgJob(jobId, tempPath, file.FileName));
+        await queue.WriteAsync(new DwgJob(jobId, tempPath, file.FileName, contentHash));
 
         logger.LogJobQueued(LogLevel.Information, jobId, file.FileName, file.Length, version);
 
@@ -163,17 +184,53 @@ public static class ApiEndpoints
             return;
         }
 
+        // Heartbeat keeps Cloudflare Tunnel and similar proxies from idle-closing the
+        // SSE connection. SSE comments (lines starting with ':') are ignored by the
+        // EventSource API, so the frontend doesn't see them.
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var writeLock = new SemaphoreSlim(1, 1);
+        var heartbeatTask = HeartbeatLoopAsync(context.Response, writeLock, heartbeatCts.Token);
+
         try
         {
             await foreach (var evt in bus.Subscribe(id, ct))
             {
-                await WriteEventAsync(context.Response, evt, ct);
+                await writeLock.WaitAsync(ct);
+                try { await WriteEventAsync(context.Response, evt, ct); }
+                finally { writeLock.Release(); }
                 if (evt.Name is "done" or "failed") break;
             }
         }
         catch (OperationCanceledException)
         {
         }
+        finally
+        {
+            heartbeatCts.Cancel();
+            try { await heartbeatTask; } catch { /* expected on cancel / disconnect */ }
+        }
+    }
+
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(15);
+
+    [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage(Justification = "PeriodicTimer 迴圈,既有 SSE 整合測試覆蓋短連線;heartbeat 行為靠手動 / 部署驗證")]
+    private static async Task HeartbeatLoopAsync(HttpResponse response, SemaphoreSlim writeLock, CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(HeartbeatInterval);
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                await writeLock.WaitAsync(ct);
+                try
+                {
+                    await response.WriteAsync(": heartbeat\n\n", ct);
+                    await response.Body.FlushAsync(ct);
+                }
+                finally { writeLock.Release(); }
+            }
+        }
+        catch (OperationCanceledException) { /* shutdown / disconnect */ }
     }
 
     private static IResult HandleGetResult(Guid id, IJobStore store)
@@ -201,6 +258,40 @@ public static class ApiEndpoints
         }
 
         return Results.Json(state.Result);
+    }
+
+    // Streams the upload to disk while computing SHA256 in the same pass —
+    // single read of the request body, no double buffering.
+    private static async Task<string> ComputeSha256HexAsync(Stream input, Stream output)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var buffer = new byte[81920];
+        int read;
+        while ((read = await input.ReadAsync(buffer)) > 0)
+        {
+            await output.WriteAsync(buffer.AsMemory(0, read));
+            sha.TransformBlock(buffer, 0, read, null, 0);
+        }
+        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        return Convert.ToHexString(sha.Hash!);
+    }
+
+    private static object BuildCachedPayload(JobState state)
+    {
+        var idStr = state.JobId.ToString();
+        return new
+        {
+            jobId = idStr,
+            status = "succeeded",
+            cached = true,
+            createdAt = state.CreatedAt,
+            links = new
+            {
+                status = $"/api/jobs/{idStr}",
+                events = $"/api/jobs/{idStr}/events",
+                result = $"/api/jobs/{idStr}/result",
+            },
+        };
     }
 
     private static object BuildJobPayload(JobState state)
@@ -295,4 +386,7 @@ internal static partial class ApiEndpointsLoggerExtensions
 {
     [LoggerMessage("Queued job {JobId} for {FileName} ({Bytes} bytes, {Version})")]
     public static partial void LogJobQueued(this ILogger logger, LogLevel level, Guid jobId, string fileName, long bytes, string version);
+
+    [LoggerMessage("Cache hit for {FileName} → reusing job {JobId}")]
+    public static partial void LogCacheHit(this ILogger logger, LogLevel level, Guid jobId, string fileName);
 }

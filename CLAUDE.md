@@ -23,7 +23,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Current State
 
-**MVP 階段**:正規 4 端點 + Channel 工作佇列 + BackgroundService worker + 靜態前端 + 整合測試已就位。`docs/03 §3` MVP Definition of Done 的 UI 視覺項仍待瀏覽器實機驗證。
+**Wave 1 ~ 6 已完成**(2026-06):整批 60 個樣本實測,**entity 覆蓋率 99.7%**(43,045 / 43,175,剩 130 略過全部是已知無解的 Solid3D × 129 + Ole2Frame × 1)。**測試 142 個全綠**。
+
+- 後端 mapper 支援 28+ entity 型別,前端 Canvas 2D 渲染含 polyline(含 bulge 弧形還原)/ arc / circle / ellipse / text / mtext(自動換行) / hatch boundary / 3D mesh projection 等多型分派
+- `DwgDocumentDto` 對外契約含 `header` / `layers`(含 `lineWeight`) / `blocks` / `entities` / **`skipped`**(型別 → 數量字典,前端 chip 用以提示「⚠ 略過 N 個 X」)
+- 4 端點 + Channel + BackgroundService + SSE 全鏈路就位;**SSE 每 15s 推 heartbeat**;**SSE 失敗自動 fallback 為輪詢**;**上傳 SHA256 cache 命中瞬時回 result**;**JobTtlSweeper** 每分鐘清 30min 以上未動的 job
+- **前端互動**:Pan / Zoom、鍵盤 `F` zoom-to-extents、`L` 圖層面板顯隱、`M` 量測模式(距離 / 周長 / shoelace 面積)、`Esc` 離開量測;滑鼠座標即時顯示;LineWeight / LineType(虛線 / 中心線 / 點劃線)bucketed 渲染
+- `docs/03 §3` MVP Definition of Done 的 UI 視覺項仍待瀏覽器實機驗證
+
+**Solid3D / Region / CadBody 正式列為 out of scope**:經 spike 證實是 ACadSharp 對 ACIS / ShapeManager 黑箱限制,**所有開源生態同卡**。詳見 [`docs/05 §1.3`](./docs/05.%20Entity%20支援矩陣.md)、付費替代方案見 [`docs/06`](./docs/06.%20付費方案評估.md)。
 
 ### Solution 結構
 
@@ -113,20 +121,16 @@ dotnet watch --project src/DwgViewer run
 
 新增更多測試專案時,放在 `tests/<專案名>/` 並用 `dotnet new xunit` 建立,接著在 `DwgViewer.slnx` 的 `<Folder Name="/tests/">` 區塊加入。記得在 csproj 加 `<ProjectReference Include="..\..\src\DwgViewer\DwgViewer.csproj" />` 才能 reference 主專案的型別。
 
-## Deployment Context
-
-開發環境為 **Windows 11**;部署目標為 **Mac mini (Intel)**,以 **Podman** 執行容器,對外網域 `vi.cyc9629.org` 透過 Cloudflare Tunnel 對應到主機 port `5225`。設計 Dockerfile/部署設定時需考量:
-- 容器內監聽的 port 需對齊 host `5225`(透過 `ASPNETCORE_URLS` 或 `-p` 設定)
-- 部分 DWG 解析函式庫為 Windows-only 或需要原生相依(例如 ODA Teigha),選用前需驗證 Linux/容器可用性
-
 ## Architecture Notes
 
 設計細節已落在 `docs/` 下,動工時請優先參考:
 
 - **`docs/01. 技術選型.md`** — 後端 ACadSharp、前端 Vanilla JS + Canvas 2D、非同步處理(`Channel<T>` + `BackgroundService` + `ConcurrentDictionary` + SSE)的選型理由
-- **`docs/02. 後端端點規格.md`** — 端點輸入輸出、SSE 事件型別、DWG JSON 契約(`header` / `layers` / `blocks` / `entities`)
-- **`docs/03. 實作待辦.md`** — MVP 必做(🎯)與第二、三波(✨)拆分,以及預備清理項
+- **`docs/02. 後端端點規格.md`** — 端點輸入輸出、SSE 事件型別、DWG JSON 契約(`header` / `layers` / `blocks` / `entities` / `skipped`)
+- **`docs/03. 實作待辦.md`** — wave 1~4 完成狀態 + wave 5 候選清單
 - **`docs/04. 測試計畫.md`** — folder 鏡像 src + file 1:1 + 風格後綴的測試結構;ApiEndpoints 整合測試、Worker 互動測試、Store/EventBus 狀態 / 行為測試、Mapper fixture 黃金測試的範圍與適切性評估
+- **`docs/05. Entity 支援矩陣.md`** — ACadSharp 3.6.12 全部 57 個 entity 型別的支援狀態、覆蓋率、實作策略;**單一可信來源**判斷「哪些可補 / 哪些無解」
+- **`docs/06. 付費方案評估.md`** — Solid3D / ACIS 若未來決定支援,八家付費方案的多維比較與選型推薦
 - **設計原則**:後端不做幾何展平,前端依需求分波渲染;座標採 DWG 原生 Y-up,前端負責 Y 翻轉
 
 已實作端點:

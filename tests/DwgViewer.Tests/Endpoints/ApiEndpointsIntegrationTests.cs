@@ -525,7 +525,8 @@ public sealed class ApiEndpointsIntegrationTests
                     Start = new[] { 0.0, 0.0 },
                     End = new[] { 100.0, 50.0 },
                 },
-            });
+            },
+            new Dictionary<string, int>());
 
         await using var factory = new ApiTestFactory();
         factory.DefaultMapper

@@ -10,6 +10,7 @@ public sealed class DwgParseWorker(
     IServiceScopeFactory scopes,
     IJobStore store,
     IJobEventBus events,
+    IJobCache cache,
     ILogger<DwgParseWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -65,6 +66,10 @@ public sealed class DwgParseWorker(
                 s.Phase = "done";
                 s.Result = dto;
             });
+            if (!string.IsNullOrEmpty(job.ContentHash))
+            {
+                cache.Set(job.ContentHash, job.JobId);
+            }
             events.Publish(job.JobId, JobEvents.Done($"/api/jobs/{job.JobId}/result"));
         }
         catch (Exception ex)
