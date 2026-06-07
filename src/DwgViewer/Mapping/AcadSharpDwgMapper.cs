@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.IO;
@@ -1007,22 +1008,27 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
             _ => null,
         };
 
-    internal static MTextDto MapMText(MText m) => new()
+    internal static MTextDto MapMText(MText m)
     {
-        Layer = m.Layer.Name,
-        Color = ToHexColor(m.Color),
-        Position = XyToArray(m.InsertPoint),
-        RawValue = m.Value ?? string.Empty,
-        PlainText = StripMTextFormatCodes(m.Value ?? string.Empty),
-        Height = m.Height,
-        Rotation = RadToDeg(m.Rotation),
-        Width = m.RectangleWidth,
-        // MText has no per-entity width / oblique; inherit from the resolved style.
-        WidthFactor = ResolveWidthFactor(m.Style?.Width ?? 1.0),
-        ObliqueAngle = RadToDeg(m.Style?.ObliqueAngle ?? 0.0),
-        FontName = ResolveFontName(m.Style),
-        AttachmentPoint = MapAttachmentPoint(m.AttachmentPoint),
-    };
+        var (plainText, lines) = ParseMText(m.Value ?? string.Empty);
+        return new MTextDto
+        {
+            Layer = m.Layer.Name,
+            Color = ToHexColor(m.Color),
+            Position = XyToArray(m.InsertPoint),
+            RawValue = m.Value ?? string.Empty,
+            PlainText = plainText,
+            Height = m.Height,
+            Rotation = RadToDeg(m.Rotation),
+            Width = m.RectangleWidth,
+            // MText has no per-entity width / oblique; inherit from the resolved style.
+            WidthFactor = ResolveWidthFactor(m.Style?.Width ?? 1.0),
+            ObliqueAngle = RadToDeg(m.Style?.ObliqueAngle ?? 0.0),
+            FontName = ResolveFontName(m.Style),
+            AttachmentPoint = MapAttachmentPoint(m.AttachmentPoint),
+            Lines = lines,
+        };
+    }
 
     private static PointDto MapPoint(Point p) => new()
     {
@@ -1143,21 +1149,99 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
         double.IsFinite(bb.Min.X) && double.IsFinite(bb.Min.Y) &&
         double.IsFinite(bb.Max.X) && double.IsFinite(bb.Max.Y);
 
-    internal static string StripMTextFormatCodes(string raw)
+    internal static string StripMTextFormatCodes(string raw) => ParseMText(raw).PlainText;
+
+    // Walk the MText raw value once, collecting the plain text (for hover /
+    // search / fallback rendering) AND a per-line style summary (Underline +
+    // HeightScale). Returns null lines when every line is default-styled, so
+    // the DTO stays compact and the renderer's fast path stays unchanged.
+    //
+    // Limitation: style is captured at the first text character on each line.
+    // Mid-line \L / \H transitions are ignored — adequate for the common CAD
+    // pattern where styled segments are separated by \P (see metric.dwg's
+    // "{\LBEDROOM\P\H0.6667x;\lHRWD FLOOR}" layout). Full sub-line runs are
+    // out of scope until a fixture demands them.
+    internal static (string PlainText, IReadOnlyList<MTextLineDto>? Lines) ParseMText(string raw)
     {
-        if (string.IsNullOrEmpty(raw)) return string.Empty;
-        var sb = new System.Text.StringBuilder(raw.Length);
+        if (string.IsNullOrEmpty(raw)) return (string.Empty, null);
+
+        var stateStack = new Stack<(bool Underline, double HeightScale)>();
+        stateStack.Push((false, 1.0));
+        var plain = new System.Text.StringBuilder(raw.Length);
+        var currentText = new System.Text.StringBuilder();
+        (bool Underline, double HeightScale) currentStartState = (false, 1.0);
+        bool currentHasText = false;
+        var lines = new List<MTextLineDto>();
+        bool anyNonDefault = false;
+
+        void TouchText()
+        {
+            if (!currentHasText)
+            {
+                currentStartState = stateStack.Peek();
+                currentHasText = true;
+            }
+        }
+
+        void FlushLine()
+        {
+            var state = currentHasText ? currentStartState : stateStack.Peek();
+            lines.Add(new MTextLineDto
+            {
+                Text = currentText.ToString(),
+                Underline = state.Underline,
+                HeightScale = state.HeightScale,
+            });
+            if (state.Underline || state.HeightScale != 1.0) anyNonDefault = true;
+            currentText.Clear();
+            currentHasText = false;
+        }
+
         for (int i = 0; i < raw.Length; i++)
         {
             char c = raw[i];
             if (c == '\\' && i + 1 < raw.Length)
             {
                 char next = raw[i + 1];
-                if (next == 'P') { sb.Append('\n'); i++; continue; }
-                if (next == '\\') { sb.Append('\\'); i++; continue; }
-                if (next == '{' || next == '}') { sb.Append(next); i++; continue; }
-                if ("LlOoKkPp~".IndexOf(next) >= 0) { i++; continue; }
-                if ("ACcFfHQTW".IndexOf(next) >= 0)
+                if (next == 'P') { plain.Append('\n'); FlushLine(); i++; continue; }
+                if (next == '\\') { plain.Append('\\'); currentText.Append('\\'); TouchText(); i++; continue; }
+                if (next == '{' || next == '}') { plain.Append(next); currentText.Append(next); TouchText(); i++; continue; }
+                if (next == 'L')
+                {
+                    var top = stateStack.Pop();
+                    stateStack.Push((true, top.HeightScale));
+                    i++;
+                    continue;
+                }
+                if (next == 'l')
+                {
+                    var top = stateStack.Pop();
+                    stateStack.Push((false, top.HeightScale));
+                    i++;
+                    continue;
+                }
+                if ("OoKkp~".IndexOf(next) >= 0) { i++; continue; }
+                if (next == 'H')
+                {
+                    var semi = raw.IndexOf(';', i + 2);
+                    if (semi > 0)
+                    {
+                        var arg = raw[(i + 2)..semi];
+                        // "\H{value}x;" — relative scale; "\H{value};" — absolute height,
+                        // unsupported (we have no base-height anchor in the per-line model).
+                        if (arg.EndsWith('x') &&
+                            double.TryParse(arg[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var factor) &&
+                            factor > 0)
+                        {
+                            var top = stateStack.Pop();
+                            stateStack.Push((top.Underline, top.HeightScale * factor));
+                        }
+                        i = semi;
+                    }
+                    else i = raw.Length;
+                    continue;
+                }
+                if ("ACcFfQTW".IndexOf(next) >= 0)
                 {
                     var semi = raw.IndexOf(';', i + 2);
                     i = semi >= 0 ? semi : raw.Length;
@@ -1168,18 +1252,34 @@ public sealed class AcadSharpDwgMapper(ILogger<AcadSharpDwgMapper> log) : IDwgMa
                     var semi = raw.IndexOf(';', i + 2);
                     if (semi > 0)
                     {
-                        var stacked = raw.Substring(i + 2, semi - i - 2);
-                        sb.Append(stacked.Replace('^', '/').Replace('#', '/'));
+                        var stacked = raw.Substring(i + 2, semi - i - 2)
+                            .Replace('^', '/').Replace('#', '/');
+                        plain.Append(stacked);
+                        currentText.Append(stacked);
+                        TouchText();
                         i = semi;
                     }
                     else i++;
                     continue;
                 }
             }
-            if (c == '{' || c == '}') continue;
-            sb.Append(c);
+            if (c == '{')
+            {
+                stateStack.Push(stateStack.Peek());
+                continue;
+            }
+            if (c == '}')
+            {
+                if (stateStack.Count > 1) stateStack.Pop();
+                continue;
+            }
+            plain.Append(c);
+            currentText.Append(c);
+            TouchText();
         }
-        return sb.ToString();
+        FlushLine();
+
+        return (plain.ToString(), anyNonDefault ? lines : null);
     }
 }
 

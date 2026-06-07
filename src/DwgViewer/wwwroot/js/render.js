@@ -5,7 +5,6 @@ export function renderDocument(canvas, doc) {
     const dpr = window.devicePixelRatio || 1;
 
     const layerMap = new Map(doc.layers.map(l => [l.name, l]));
-    const blocks = doc.blocks ?? {};
     const entities = doc.entities ?? [];
     const bbox = doc.header?.boundingBox ?? { min: [0, 0], max: [1, 1] };
 
@@ -13,6 +12,10 @@ export function renderDocument(canvas, doc) {
         scale: 1,
         tx: 0,
         ty: 0,
+        // Mutable so callers can swap to a filtered version (e.g. "hide
+        // sub-views" toggle replaces with a cluster-pruned copy without
+        // re-creating the viewport).
+        blocks: doc.blocks ?? {},
         overlay: null,  // optional (ctx, viewport, dpr) => void, called after entities
         recomputeFit() {
             const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -26,7 +29,7 @@ export function renderDocument(canvas, doc) {
             this.ty = h / 2 + cy * this.scale;
         },
         draw() {
-            drawAll(ctx, canvas, dpr, this, entities, blocks, layerMap);
+            drawAll(ctx, canvas, dpr, this, entities, this.blocks, layerMap);
             if (this.overlay) this.overlay(ctx, this, dpr);
         },
     };
@@ -231,7 +234,7 @@ function drawEllipse(ctx, e) {
 // than AutoCAD's romans.shx — matching cap-height exactly makes the labels
 // look visually bulkier than reference viewers (dwgsee.com etc.). Mapping
 // Height → em-size 1:1 lands closer to the reference look.
-const HEIGHT_TO_EM = 0.7;
+const HEIGHT_TO_EM = 1.0;
 
 // Narrower-than-Arial system fonts only — zero licensing risk (no font files
 // embedded). Tahoma is ubiquitous on Windows / present on Linux distros that
@@ -299,9 +302,10 @@ function mapDwgVAlignToCanvas(v) {
 }
 
 function drawMText(ctx, e, vp) {
-    const txt = e.plainText ?? '';
-    if (!txt) return;
-    const height = Math.max(e.height || 1, 0.1);
+    const structured = Array.isArray(e.lines) && e.lines.length > 0;
+    const fallbackText = e.plainText ?? '';
+    if (!structured && !fallbackText) return;
+    const baseHeight = Math.max(e.height || 1, 0.1);
     const widthFactor = e.widthFactor ?? 1;
     const obliqueRad = (e.obliqueAngle ?? 0) * Math.PI / 180;
     ctx.save();
@@ -311,28 +315,67 @@ function drawMText(ctx, e, vp) {
     if (widthFactor !== 1 || obliqueRad !== 0) {
         ctx.transform(widthFactor, 0, -Math.tan(obliqueRad), 1, 0, 0);
     }
-    ctx.font = `${height * HEIGHT_TO_EM}px ${TEXT_FONT_STACK}`;
     const align = attachmentAlign(e.attachmentPoint);
     ctx.textAlign = align.horizontal;
-    ctx.textBaseline = align.vertical;
-    // Honour DWG explicit \n first, then char-wrap each paragraph against
-    // RectangleWidth. Char-level break works for CJK and degrades gracefully
-    // for Latin (may split mid-word but engineering text is typically short).
-    // measureText runs in the transformed frame so WidthFactor is already
-    // baked into the returned widths — comparison against e.width (world
-    // units) stays correct.
-    const paragraphs = txt.split('\n');
-    const lines = [];
-    for (const para of paragraphs) {
-        for (const sub of wrapTextChars(ctx, para, e.width)) lines.push(sub);
-    }
-    // Match AutoCAD's MText "Single" line spacing factor (1.0×): line height
-    // ≈ 1.2 × Height for the rendered cap-height we ship.
-    const lineGap = height * 1.2;
-    for (let i = 0; i < lines.length; i++) {
-        ctx.fillText(lines[i], 0, i * lineGap);
+    // For structured MText (carries \L underline / \H{n}x; height-scale runs
+    // from the mapper) we anchor each line by its TOP edge so underline
+    // placement below baseline is deterministic. Plain-text MText keeps the
+    // legacy attachment-derived baseline.
+    ctx.textBaseline = structured ? 'top' : align.vertical;
+
+    if (structured) {
+        let y = 0;
+        for (const line of e.lines) {
+            const scale = line.heightScale ?? 1;
+            const lineEm = baseHeight * scale * HEIGHT_TO_EM;
+            ctx.font = `${lineEm}px ${TEXT_FONT_STACK}`;
+            // Wrap each styled line against RectangleWidth using its own font;
+            // the underline + scale persist across wrapped sub-lines.
+            const subs = wrapTextChars(ctx, line.text ?? '', e.width);
+            for (const sub of subs) {
+                if (sub) {
+                    ctx.fillText(sub, 0, y);
+                    if (line.underline) drawUnderline(ctx, sub, y, lineEm, align.horizontal);
+                }
+                // Line gap scales with this line's height — preserves visual
+                // hierarchy between e.g. an H=1.0 caption and an H=0.6667 sub.
+                y += baseHeight * scale * 1.2;
+            }
+        }
+    } else {
+        ctx.font = `${baseHeight * HEIGHT_TO_EM}px ${TEXT_FONT_STACK}`;
+        // Honour DWG explicit \n first, then char-wrap each paragraph against
+        // RectangleWidth. Char-level break works for CJK and degrades gracefully
+        // for Latin (may split mid-word but engineering text is typically short).
+        // measureText runs in the transformed frame so WidthFactor is already
+        // baked into the returned widths — comparison against e.width (world
+        // units) stays correct.
+        const paragraphs = fallbackText.split('\n');
+        const lines = [];
+        for (const para of paragraphs) {
+            for (const sub of wrapTextChars(ctx, para, e.width)) lines.push(sub);
+        }
+        // Match AutoCAD's MText "Single" line spacing factor (1.0×): line height
+        // ≈ 1.2 × Height for the rendered cap-height we ship.
+        const lineGap = baseHeight * 1.2;
+        for (let i = 0; i < lines.length; i++) {
+            ctx.fillText(lines[i], 0, i * lineGap);
+        }
     }
     ctx.restore();
+}
+
+// Draw a thin filled rect just below cap height. Caller already set ctx.font
+// for the run's size, so measureText returns advance in the transformed frame
+// (WidthFactor included). Underline X aligns with the same anchor the glyphs
+// will use under the current textAlign.
+function drawUnderline(ctx, text, lineTopY, lineEm, horizontalAlign) {
+    const w = ctx.measureText(text).width;
+    const x = horizontalAlign === 'center' ? -w / 2
+            : horizontalAlign === 'right'  ? -w
+            : 0;
+    // 0.95 em below the line's top ≈ just under baseline for top-anchored text.
+    ctx.fillRect(x, lineTopY + lineEm * 0.95, w, lineEm * 0.06);
 }
 
 function wrapTextChars(ctx, text, maxWidth) {

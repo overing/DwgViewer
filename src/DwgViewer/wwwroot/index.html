@@ -33,25 +33,13 @@
             <button id="back-btn">← 重新上傳</button>
             <button id="zoom-fit-btn" title="縮放至全部(快捷鍵 F)">⛶ 縮放至全部</button>
             <button id="layers-toggle-btn" title="顯示 / 隱藏圖層面板(快捷鍵 L)">圖層</button>
-            <button id="measure-btn" title="量測距離 / 面積(快捷鍵 M;ESC 離開)">📏 量測</button>
-            <button id="search-btn" title="搜尋 entity(快捷鍵 /)">🔍 搜尋</button>
-            <button id="export-png-btn" title="將當前視窗匯出為 PNG">💾 PNG</button>
-            <span id="measure-readout" class="measure-readout" hidden></span>
+            <button id="subview-hide-btn" title="隱藏 block 副視圖:對每個 block 只保留與其 BasePoint 最近的連通群,適合處理 library 多視圖 block(預設關閉)">副視圖隱藏</button>
+            <span id="file-name" class="file-name" hidden></span>
             <span id="entity-count" class="entity-count"></span>
             <span id="skipped-count" class="skipped-count" hidden title=""></span>
             <span id="cursor-coords" class="cursor-coords"></span>
         </div>
         <div id="entity-tooltip" class="entity-tooltip" hidden></div>
-        <aside id="search-panel" class="search-panel" hidden>
-            <div class="search-panel-header">
-                <input type="search" id="search-input" placeholder="搜尋 layer / 文字 / block 名…" autocomplete="off">
-                <button id="search-close-btn" type="button" title="關閉(快捷鍵 /)">×</button>
-            </div>
-            <div class="search-panel-meta">
-                <span id="search-count">0 個結果</span>
-            </div>
-            <ul id="search-results"></ul>
-        </aside>
         <aside id="layers-panel" class="layers-panel" hidden>
             <div class="layers-panel-header">
                 <span>圖層</span>

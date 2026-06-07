@@ -349,6 +349,99 @@ public sealed class AcadSharpDwgMapperUnitTests
         Assert.Equal(expected, AcadSharpDwgMapper.MapUnits(input));
     }
 
+    // ParseMText structured-lines output — needed for MText \L (underline)
+    // and \H{n}x; (height scale) to make it to the renderer. Covers the
+    // metric.dwg label pattern "{\LBEDROOM\P\H0.6667x;\lHRWD FLOOR}".
+
+    [Fact(DisplayName = "ParseMText:空字串 → PlainText 空、Lines null")]
+    public void ParseMText_Empty_ReturnsNullLines()
+    {
+        var (plain, lines) = AcadSharpDwgMapper.ParseMText("");
+
+        Assert.Equal(string.Empty, plain);
+        Assert.Null(lines);
+    }
+
+    [Fact(DisplayName = "ParseMText:無格式碼純文字 → Lines null(維持精簡 JSON)")]
+    public void ParseMText_PlainText_ReturnsNullLines()
+    {
+        var (plain, lines) = AcadSharpDwgMapper.ParseMText("hello world");
+
+        Assert.Equal("hello world", plain);
+        Assert.Null(lines);
+    }
+
+    [Fact(DisplayName = "ParseMText:metric.dwg 房間 label → 兩行各帶 underline / heightScale")]
+    public void ParseMText_MetricRoomLabel_YieldsTwoStyledLines()
+    {
+        // {\LBEDROOM\P\H0.6667x;\lHRWD FLOOR}
+        var raw = @"{\LBEDROOM\P\H0.6667x;\lHRWD FLOOR}";
+
+        var (plain, lines) = AcadSharpDwgMapper.ParseMText(raw);
+
+        Assert.Equal("BEDROOM\nHRWD FLOOR", plain);
+        Assert.NotNull(lines);
+        Assert.Equal(2, lines!.Count);
+
+        Assert.Equal("BEDROOM", lines[0].Text);
+        Assert.True(lines[0].Underline);
+        Assert.Equal(1.0, lines[0].HeightScale);
+
+        Assert.Equal("HRWD FLOOR", lines[1].Text);
+        Assert.False(lines[1].Underline);
+        Assert.Equal(0.6667, lines[1].HeightScale, 4);
+    }
+
+    [Fact(DisplayName = "ParseMText:只有 \\L → 單行 underline=true")]
+    public void ParseMText_OnlyUnderlineOpen_FlagsLine()
+    {
+        var (plain, lines) = AcadSharpDwgMapper.ParseMText(@"\LBEDROOM");
+
+        Assert.Equal("BEDROOM", plain);
+        Assert.NotNull(lines);
+        Assert.Single(lines!);
+        Assert.True(lines[0].Underline);
+        Assert.Equal(1.0, lines[0].HeightScale);
+    }
+
+    [Fact(DisplayName = "ParseMText:相對高度 \\H2x; → heightScale=2.0")]
+    public void ParseMText_RelativeHeightScale_CapturedOnLine()
+    {
+        var (plain, lines) = AcadSharpDwgMapper.ParseMText(@"\H2x;BIG");
+
+        Assert.Equal("BIG", plain);
+        Assert.NotNull(lines);
+        Assert.Equal(2.0, lines![0].HeightScale);
+    }
+
+    [Fact(DisplayName = "ParseMText:絕對高度 \\H5; → 不變更 scale(per-line 模型不模擬絕對值)")]
+    public void ParseMText_AbsoluteHeight_LeavesScaleAtDefault()
+    {
+        var (_, lines) = AcadSharpDwgMapper.ParseMText(@"\H5;text");
+
+        // 絕對高度(無 'x' 後綴)無法以「相對 base height」表達;parser 跳過該 code
+        // 不改 scale,該行視為預設樣式,因此 Lines 應為 null。
+        Assert.Null(lines);
+    }
+
+    [Fact(DisplayName = "ParseMText:link to MapMText → Lines 進到 DTO")]
+    public void MapMText_StructuredValue_PropagatesLinesToDto()
+    {
+        var m = new MText
+        {
+            Layer = new Layer("L"),
+            Value = @"{\LBEDROOM\P\H0.6667x;\lHRWD FLOOR}",
+            Height = 0.2286,
+        };
+
+        var dto = AcadSharpDwgMapper.MapMText(m);
+
+        Assert.NotNull(dto.Lines);
+        Assert.Equal(2, dto.Lines!.Count);
+        Assert.True(dto.Lines[0].Underline);
+        Assert.Equal(0.6667, dto.Lines[1].HeightScale, 4);
+    }
+
     [Theory(DisplayName = "StripMTextFormatCodes:剝除 MText 各種格式碼")]
     [InlineData("", "")]
     [InlineData("plain text", "plain text")]

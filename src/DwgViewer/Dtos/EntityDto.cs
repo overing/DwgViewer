@@ -107,6 +107,18 @@ public sealed record TextDto : EntityDto
     public double[]? AlignmentPoint { get; init; }
 }
 
+// Per-line style derived from MText format codes (\L underline, \H{n}x; height
+// scale). Only emitted when the MText contains at least one non-default run —
+// the renderer falls back to plainText with default styling otherwise.
+[ExcludeFromCodeCoverage(Justification = "單純的資料結構，沒有邏輯需要測試")]
+public sealed record MTextLineDto
+{
+    public required string Text { get; init; }
+    public bool Underline { get; init; }
+    // Multiplier applied to MText.Height for this line (e.g. \H0.6667x; → 0.6667).
+    public double HeightScale { get; init; } = 1.0;
+}
+
 [ExcludeFromCodeCoverage(Justification = "單純的資料結構，沒有邏輯需要測試")]
 public sealed record MTextDto : EntityDto
 {
@@ -122,6 +134,9 @@ public sealed record MTextDto : EntityDto
     public double ObliqueAngle { get; init; }
     public string? FontName { get; init; }
     public string AttachmentPoint { get; init; } = "topLeft";
+    // Null when raw value carries no \L / \H{n}x; runs; the renderer then
+    // treats PlainText as a single default-styled string.
+    public IReadOnlyList<MTextLineDto>? Lines { get; init; }
 }
 
 [ExcludeFromCodeCoverage(Justification = "單純的資料結構，沒有邏輯需要測試")]

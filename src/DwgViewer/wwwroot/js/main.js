@@ -19,23 +19,15 @@ const els = {
     backBtn: document.getElementById('back-btn'),
     zoomFitBtn: document.getElementById('zoom-fit-btn'),
     layersToggleBtn: document.getElementById('layers-toggle-btn'),
+    subviewHideBtn: document.getElementById('subview-hide-btn'),
     layersPanel: document.getElementById('layers-panel'),
     layersList: document.getElementById('layers-list'),
     layersAllBtn: document.getElementById('layers-all-btn'),
     layersNoneBtn: document.getElementById('layers-none-btn'),
     cursorCoords: document.getElementById('cursor-coords'),
-    measureBtn: document.getElementById('measure-btn'),
-    measureReadout: document.getElementById('measure-readout'),
-    canvasSection: document.getElementById('canvas-section'),
+    fileName: document.getElementById('file-name'),
     recentUploads: document.getElementById('recent-uploads'),
     entityTooltip: document.getElementById('entity-tooltip'),
-    searchBtn: document.getElementById('search-btn'),
-    searchPanel: document.getElementById('search-panel'),
-    searchInput: document.getElementById('search-input'),
-    searchCloseBtn: document.getElementById('search-close-btn'),
-    searchCount: document.getElementById('search-count'),
-    searchResults: document.getElementById('search-results'),
-    exportPngBtn: document.getElementById('export-png-btn'),
     errorMessage: document.getElementById('error-message'),
     errorDetail: document.getElementById('error-detail'),
     retryBtn: document.getElementById('retry-btn'),
@@ -50,7 +42,13 @@ let state = {
     pollTimer: null,
     viewport: null,
     layers: null,
-    measure: { active: false, points: [], cursor: null },
+    // Subview-hide toggle. originalBlocks is the unaltered doc.blocks; when the
+    // toggle is on, filteredBlocks (lazily computed) is swapped onto the
+    // viewport. State persists across redraws so the user's preference sticks
+    // until they upload a new file.
+    subviewHide: false,
+    originalBlocks: null,
+    filteredBlocks: null,
 };
 
 function showScreen(name) {
@@ -70,7 +68,26 @@ function resetState() {
     }
     state.viewport = null;
     state.entityIndex = null;
+    state.originalBlocks = null;
+    state.filteredBlocks = null;
+    state.subviewHide = false;
+    els.subviewHideBtn.classList.remove('active');
     els.entityTooltip.hidden = true;
+    els.fileName.hidden = true;
+    els.fileName.textContent = '';
+    els.fileName.removeAttribute('title');
+}
+
+function showFileName(name) {
+    if (!name) {
+        els.fileName.hidden = true;
+        els.fileName.textContent = '';
+        els.fileName.removeAttribute('title');
+        return;
+    }
+    els.fileName.textContent = name;
+    els.fileName.title = name;  // full name on hover when truncated by ellipsis
+    els.fileName.hidden = false;
 }
 
 async function preValidate(file) {
@@ -203,6 +220,230 @@ window.addEventListener('keydown', (e) => {
     els.layersPanel.hidden = !els.layersPanel.hidden;
 });
 
+// ─── Subview hide toggle ───────────────────────────────────────────────────
+// Some library blocks (Autodesk sample's Toilet / Sink / etc.) bundle multiple
+// independent figures — top + front + side view — in one block definition. On
+// INSERT these collapse to the same world location because of unit-conversion
+// scaling, and they all render on top of each other. dwgsee.com apparently
+// runs a similar heuristic and only shows the figure nearest the block's
+// BasePoint. This toggle does the same: union-find clusters each block's
+// entities by bbox adjacency, then keeps only the cluster whose bbox is
+// closest to the block BasePoint.
+
+els.subviewHideBtn.addEventListener('click', () => {
+    if (!state.viewport || !state.originalBlocks) return;
+    state.subviewHide = !state.subviewHide;
+    els.subviewHideBtn.classList.toggle('active', state.subviewHide);
+    if (state.subviewHide) {
+        if (!state.filteredBlocks) state.filteredBlocks = buildFilteredBlocks(state.originalBlocks);
+        state.viewport.blocks = state.filteredBlocks;
+    } else {
+        state.viewport.blocks = state.originalBlocks;
+    }
+    state.viewport.draw();
+});
+
+// For each block, decompose its entities into connected components by bbox
+// adjacency, then pick the component whose bbox is closest to the BasePoint.
+// Returns a new blocks dict with the kept entities; blocks that already have
+// a single cluster (or too few entities to bother) are passed through as-is.
+function buildFilteredBlocks(originalBlocks) {
+    const bboxCache = new Map();
+    function resolveBlock(blockName) {
+        if (bboxCache.has(blockName)) return bboxCache.get(blockName);
+        const b = originalBlocks[blockName];
+        if (!b) { bboxCache.set(blockName, null); return null; }
+        const bb = unionBboxes((b.entities ?? []).map(e => entityBbox(e, resolveBlock)));
+        bboxCache.set(blockName, bb);
+        return bb;
+    }
+    const out = {};
+    for (const name in originalBlocks) {
+        const b = originalBlocks[name];
+        const kept = filterBlockToMainCluster(b, resolveBlock);
+        out[name] = kept === b.entities ? b : { ...b, entities: kept };
+    }
+    return out;
+}
+
+// Two-pass library-block detector.
+//
+// Pass 1 — X asymmetry. Multi-view blocks like Toilet place auxiliary views
+// offset along X from BasePoint, producing a markedly lopsided bbox. We hide
+// the clusters that extend into the long side.
+//
+// Pass 2 — dominance. Blocks symmetric around BasePoint but containing a
+// clearly dominant top-view cluster plus smaller stragglers (Sink fits this
+// — main basin ≈ 19 entities, side fittings ≈ 5/4/1) keep only the dominant
+// cluster.
+//
+// MIN_FILTER_ENTITIES gates both paths: short blocks (window markers, the
+// label + plan-rectangle pairs around the perimeter) routinely look
+// "asymmetric" because their label sits a few units off-centre. They have
+// way fewer entities than a real multi-view fixture, so we just don't touch
+// them — strictly safer than misclassifying a single legit block.
+const MIN_FILTER_ENTITIES = 20;
+const ASYMMETRY_THRESHOLD = 1.8;
+const DOMINANCE_RATIO = 2.5;
+const CLUSTER_EPS_FACTOR = 0.02;
+const DOMINANCE_EPS_FACTORS = [0.02, 0.05, 0.10];
+
+function filterBlockToMainCluster(block, resolveBlock) {
+    const entities = block.entities ?? [];
+    if (entities.length < MIN_FILTER_ENTITIES) return entities;
+
+    const bboxes = entities.map(e => entityBbox(e, resolveBlock));
+    const overall = unionBboxes(bboxes.filter(b => b));
+    if (!overall) return entities;
+
+    const basePoint = block.basePoint ?? [0, 0];
+
+    // Pass 1: X asymmetry → hide far-side clusters (Toilet path).
+    const leftExt = basePoint[0] - overall[0];
+    const rightExt = overall[2] - basePoint[0];
+    if (leftExt > 0 && rightExt > 0) {
+        const xRatio = Math.max(leftExt, rightExt) / Math.min(leftExt, rightExt);
+        if (xRatio >= ASYMMETRY_THRESHOLD) {
+            const result = filterByXAsymmetry(entities, bboxes, basePoint, overall, leftExt, rightExt, resolveBlock);
+            if (result !== entities) return result;
+        }
+    }
+
+    // Pass 2: dominance — sweep eps from tight to loose, keep largest cluster
+    // when it dwarfs the second largest (Sink path).
+    const entVerts = entities.map(e => entityVertices(e, resolveBlock));
+    const diag = Math.hypot(overall[2] - overall[0], overall[3] - overall[1]);
+    for (const factor of DOMINANCE_EPS_FACTORS) {
+        const clusters = clusterByVertexDistance(entVerts, diag * factor);
+        if (clusters.length < 2) continue;
+        clusters.sort((a, b) => b.length - a.length);
+        const ratio = clusters[0].length / clusters[1].length;
+        if (ratio < DOMINANCE_RATIO) continue;
+        const keep = new Set(clusters[0]);
+        for (let i = 0; i < entities.length; i++) {
+            if (!entVerts[i] || entVerts[i].length === 0) keep.add(i);
+        }
+        return entities.filter((_, i) => keep.has(i));
+    }
+    return entities;
+}
+
+function filterByXAsymmetry(entities, bboxes, basePoint, overall, leftExt, rightExt, resolveBlock) {
+    const longRight = rightExt > leftExt;
+    // Auxiliary views live past the mirror of the SHORT side; symmetric "main
+    // view" content fits inside [-shortExt, +shortExt] around BasePoint.
+    const farThreshold = longRight ? basePoint[0] + leftExt : basePoint[0] - rightExt;
+
+    const entVerts = entities.map(e => entityVertices(e, resolveBlock));
+    const diag = Math.hypot(overall[2] - overall[0], overall[3] - overall[1]);
+    const clusters = clusterByVertexDistance(entVerts, diag * CLUSTER_EPS_FACTOR);
+    if (clusters.length < 2) return entities;
+
+    const keep = new Set();
+    for (const cluster of clusters) {
+        const cb = unionBboxes(cluster.map(i => bboxes[i]).filter(b => b));
+        if (!cb) {
+            for (const i of cluster) keep.add(i);
+            continue;
+        }
+        const inFar = longRight ? (cb[2] > farThreshold + 0.001) : (cb[0] < farThreshold - 0.001);
+        if (!inFar) for (const i of cluster) keep.add(i);
+    }
+    for (let i = 0; i < entities.length; i++) {
+        if (!entVerts[i] || entVerts[i].length === 0) keep.add(i);
+    }
+    if (keep.size === entities.length) return entities;
+    return entities.filter((_, i) => keep.has(i));
+}
+
+// Union-Find clustering by vertex-pair proximity. Returns list of clusters
+// (each is an array of entity indices). Entities with no extractable vertices
+// are excluded — caller re-attaches them after picking the main cluster.
+function clusterByVertexDistance(entVerts, eps) {
+    const n = entVerts.length;
+    const uf = new Array(n);
+    for (let i = 0; i < n; i++) uf[i] = i;
+    function find(x) {
+        while (uf[x] !== x) { uf[x] = uf[uf[x]]; x = uf[x]; }
+        return x;
+    }
+    function union(a, b) {
+        const ra = find(a), rb = find(b);
+        if (ra !== rb) uf[ra] = rb;
+    }
+    const eps2 = eps * eps;
+    for (let i = 0; i < n; i++) {
+        const vi = entVerts[i];
+        if (!vi || vi.length === 0) continue;
+        for (let j = i + 1; j < n; j++) {
+            const vj = entVerts[j];
+            if (!vj || vj.length === 0) continue;
+            let merged = false;
+            for (let a = 0; a < vi.length && !merged; a++) {
+                const ax = vi[a][0], ay = vi[a][1];
+                for (let b = 0; b < vj.length; b++) {
+                    const dx = ax - vj[b][0], dy = ay - vj[b][1];
+                    if (dx * dx + dy * dy < eps2) { union(i, j); merged = true; break; }
+                }
+            }
+        }
+    }
+    const groups = new Map();
+    for (let i = 0; i < n; i++) {
+        if (!entVerts[i] || entVerts[i].length === 0) continue;
+        const r = find(i);
+        if (!groups.has(r)) groups.set(r, []);
+        groups.get(r).push(i);
+    }
+    return [...groups.values()];
+}
+
+// Representative vertex set per entity: line/arc endpoints, polyline vertices,
+// solid corners, hatch loop points, plus position-only anchor for text and
+// inserts. The clustering only needs these "interesting points"; we don't
+// sample along curves because that would add cost without changing topology.
+function entityVertices(ent, resolveBlock) {
+    switch (ent.type) {
+        case 'line':
+            return [ent.start, ent.end];
+        case 'arc': {
+            const sa = (ent.startAngle ?? 0) * Math.PI / 180;
+            const ea = (ent.endAngle ?? 0) * Math.PI / 180;
+            return [
+                [ent.center[0] + ent.radius * Math.cos(sa), ent.center[1] + ent.radius * Math.sin(sa)],
+                [ent.center[0] + ent.radius * Math.cos(ea), ent.center[1] + ent.radius * Math.sin(ea)],
+            ];
+        }
+        case 'circle':
+        case 'ellipse':
+            // No natural endpoints; anchor on center so a co-located text or
+            // insert can still chain through it.
+            return [ent.center];
+        case 'polyline':
+            return ent.vertices ? ent.vertices.map(v => v.point) : [];
+        case 'spline':
+            return ent.points ?? [];
+        case 'solid2d':
+            return ent.corners ?? [];
+        case 'hatch': {
+            const pts = [];
+            for (const loop of ent.loops ?? []) {
+                for (const p of (loop.points ?? [])) pts.push(p);
+            }
+            return pts;
+        }
+        case 'leader':
+            return ent.vertices ?? [];
+        case 'text':
+        case 'mtext':
+        case 'point':
+        case 'insert':
+            return [ent.position];
+        default:
+            return [];
+    }
+}
+
 function renderLayersPanel(layers) {
     state.layers = layers;
     els.layersList.innerHTML = '';
@@ -253,33 +494,6 @@ els.canvas.addEventListener('mousemove', (e) => {
 });
 els.canvas.addEventListener('mouseleave', () => {
     els.cursorCoords.textContent = '';
-    state.measure.cursor = null;
-    if (state.measure.active) state.viewport?.draw();
-});
-
-// ─── Measurement tool ──────────────────────────────────────────────────────
-
-els.measureBtn.addEventListener('click', () => toggleMeasure());
-window.addEventListener('keydown', (e) => {
-    if (!state.viewport) return;
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-    if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMeasure(); }
-    if (e.key === 'Escape' && state.measure.active) { e.preventDefault(); endMeasure(); }
-});
-
-els.canvas.addEventListener('click', (e) => {
-    if (!state.measure.active || !state.viewport) return;
-    const p = screenToWorld(e.clientX, e.clientY);
-    if (!p) return;
-    state.measure.points.push(p);
-    updateMeasureReadout();
-    state.viewport.draw();
-});
-
-els.canvas.addEventListener('mousemove', (e) => {
-    if (!state.measure.active || !state.viewport) return;
-    state.measure.cursor = screenToWorld(e.clientX, e.clientY);
-    state.viewport.draw();
 });
 
 function screenToWorld(clientX, clientY) {
@@ -290,102 +504,6 @@ function screenToWorld(clientX, clientY) {
         (mx - state.viewport.tx) / state.viewport.scale,
         (state.viewport.ty - my) / state.viewport.scale,
     ];
-}
-
-function toggleMeasure() {
-    if (state.measure.active) endMeasure();
-    else startMeasure();
-}
-
-function startMeasure() {
-    state.measure.active = true;
-    state.measure.points = [];
-    state.measure.cursor = null;
-    els.measureBtn.classList.add('active');
-    els.canvasSection.classList.add('measure-mode');
-    els.measureReadout.hidden = false;
-    els.measureReadout.textContent = '點擊累積點;ESC 或再次點擊「量測」結束';
-    if (state.viewport) {
-        state.viewport.overlay = drawMeasureOverlay;
-        state.viewport.draw();
-    }
-}
-
-function endMeasure() {
-    state.measure.active = false;
-    state.measure.points = [];
-    state.measure.cursor = null;
-    els.measureBtn.classList.remove('active');
-    els.canvasSection.classList.remove('measure-mode');
-    els.measureReadout.hidden = true;
-    if (state.viewport) {
-        state.viewport.overlay = null;
-        state.viewport.draw();
-    }
-}
-
-function updateMeasureReadout() {
-    const pts = state.measure.points;
-    if (pts.length < 2) {
-        els.measureReadout.textContent = `已選 ${pts.length} 點;再點 ${2 - pts.length} 點開始量測`;
-        return;
-    }
-    let perimeter = 0;
-    for (let i = 1; i < pts.length; i++) {
-        perimeter += Math.hypot(pts[i][0] - pts[i-1][0], pts[i][1] - pts[i-1][1]);
-    }
-    if (pts.length === 2) {
-        els.measureReadout.textContent = `距離: ${perimeter.toFixed(3)}`;
-        return;
-    }
-    // Closed polygon: shoelace area
-    let area = 0;
-    for (let i = 0; i < pts.length; i++) {
-        const [x1, y1] = pts[i];
-        const [x2, y2] = pts[(i + 1) % pts.length];
-        area += x1 * y2 - x2 * y1;
-        if (i < pts.length - 1) continue;
-        perimeter += Math.hypot(x2 - x1, y2 - y1);  // closing edge
-    }
-    area = Math.abs(area) / 2;
-    els.measureReadout.textContent = `周長: ${perimeter.toFixed(3)} · 面積: ${area.toFixed(3)}`;
-}
-
-// Overlay is invoked by render.js after the entity pass; the ctx still has the
-// world-space transform applied, so all measurements draw in DWG coordinates.
-function drawMeasureOverlay(ctx, vp, dpr) {
-    const pts = state.measure.points;
-    const cursor = state.measure.cursor;
-    if (pts.length === 0 && !cursor) return;
-
-    const px = 1 / vp.scale;  // 1 CSS pixel in world units
-    ctx.save();
-    ctx.strokeStyle = '#ff9f43';
-    ctx.fillStyle = '#ff9f43';
-    ctx.lineWidth = 1.5 * px;
-    ctx.setLineDash([4 * px, 3 * px]);
-
-    if (pts.length > 0) {
-        ctx.beginPath();
-        ctx.moveTo(pts[0][0], pts[0][1]);
-        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-        if (cursor) ctx.lineTo(cursor[0], cursor[1]);
-        else if (pts.length >= 3) ctx.lineTo(pts[0][0], pts[0][1]);
-        ctx.stroke();
-    }
-
-    ctx.setLineDash([]);
-    for (const [x, y] of pts) {
-        ctx.beginPath();
-        ctx.arc(x, y, 4 * px, 0, Math.PI * 2);
-        ctx.fill();
-    }
-    if (cursor) {
-        ctx.beginPath();
-        ctx.arc(cursor[0], cursor[1], 3 * px, 0, Math.PI * 2);
-        ctx.stroke();
-    }
-    ctx.restore();
 }
 
 async function startUpload(file) {
@@ -494,12 +612,15 @@ async function loadAndRender(resultUrl) {
     showScreen('canvas');
     resizeCanvasToWindow();
     state.viewport = renderDocument(els.canvas, doc);
+    state.originalBlocks = state.viewport.blocks;
+    state.filteredBlocks = null;  // lazy; first toggle-on triggers compute
     attachViewportControls(els.canvas, state.viewport, () => state.viewport.draw());
     els.entityCount.textContent = `entities: ${doc.entities.length} · blocks: ${Object.keys(doc.blocks).length} · layers: ${doc.layers.length}`;
     updateSkippedChip(doc.skipped);
     renderLayersPanel(doc.layers);
     els.layersPanel.hidden = true;
     state.entityIndex = buildEntityIndex(doc);  // hidden by default — user opens with button or L
+    showFileName(state.lastFileName);
 
     // Persist to recents — resultUrl is /api/jobs/{id}/result, extract the id.
     const match = String(resultUrl).match(/\/api\/jobs\/([^/]+)\/result/);
@@ -591,109 +712,6 @@ function showError(message, code) {
     els.errorMessage.textContent = message;
     els.errorDetail.textContent = code ? `(${code})` : '';
     showScreen('error');
-}
-
-// ─── Export current viewport as PNG ────────────────────────────────────────
-
-els.exportPngBtn.addEventListener('click', exportPng);
-
-function exportPng() {
-    if (!state.viewport) return;
-    els.canvas.toBlob((blob) => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
-        const base = (state.lastFileName ?? 'view').replace(/\.dwg$/i, '');
-        a.href = url;
-        a.download = `${base}_${stamp}.png`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-    }, 'image/png');
-}
-
-// ─── Search panel ──────────────────────────────────────────────────────────
-
-els.searchBtn.addEventListener('click', () => toggleSearch());
-els.searchCloseBtn.addEventListener('click', () => toggleSearch(false));
-els.searchInput.addEventListener('input', () => runSearch(els.searchInput.value));
-
-window.addEventListener('keydown', (e) => {
-    if (!state.viewport) return;
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
-        if (e.key === 'Escape' && e.target === els.searchInput) {
-            els.searchInput.blur();
-            toggleSearch(false);
-        }
-        return;
-    }
-    if (e.key === '/') {
-        e.preventDefault();
-        toggleSearch(true);
-    }
-});
-
-function toggleSearch(force) {
-    const open = force ?? els.searchPanel.hidden;
-    els.searchPanel.hidden = !open;
-    if (open) {
-        els.searchInput.focus();
-        els.searchInput.select();
-    }
-}
-
-function runSearch(query) {
-    const q = query.trim().toLowerCase();
-    els.searchResults.innerHTML = '';
-    if (!q || !state.entityIndex) {
-        els.searchCount.textContent = q ? '0 個結果' : '輸入關鍵字…';
-        return;
-    }
-    const matches = [];
-    for (const item of state.entityIndex) {
-        const text = entitySearchText(item.ent);
-        if (text.includes(q)) matches.push(item);
-        if (matches.length >= 200) break;
-    }
-    els.searchCount.textContent = `${matches.length} 個結果${matches.length >= 200 ? '(已截斷)' : ''}`;
-    for (const m of matches) renderSearchResult(m);
-}
-
-function entitySearchText(ent) {
-    const parts = [ent.type, ent.layer];
-    if (ent.value) parts.push(ent.value);
-    if (ent.plainText) parts.push(ent.plainText);
-    if (ent.blockName) parts.push(ent.blockName);
-    if (ent.patternName) parts.push(ent.patternName);
-    return parts.join(' ').toLowerCase();
-}
-
-function renderSearchResult({ ent, bbox }) {
-    const li = document.createElement('li');
-    const head = document.createElement('div');
-    head.innerHTML = `<span class="search-result-type">${ent.type}</span><span class="search-result-layer">${escapeHtml(ent.layer)}</span>`;
-    const summary = document.createElement('div');
-    summary.className = 'search-result-summary';
-    summary.textContent = ent.value ?? ent.plainText ?? ent.blockName ?? ent.patternName ?? '—';
-    li.append(head, summary);
-    li.addEventListener('click', () => zoomToBbox(bbox));
-    els.searchResults.appendChild(li);
-}
-
-function zoomToBbox(bbox) {
-    if (!bbox || !state.viewport) return;
-    const w = els.canvas.clientWidth, h = els.canvas.clientHeight;
-    const dx = (bbox[2] - bbox[0]) || 1;
-    const dy = (bbox[3] - bbox[1]) || 1;
-    const padding = 1.5;  // 1.5x bbox = comfortable framing around the hit
-    state.viewport.scale = Math.min(w / (dx * padding), h / (dy * padding));
-    const cx = (bbox[0] + bbox[2]) / 2;
-    const cy = (bbox[1] + bbox[3]) / 2;
-    state.viewport.tx = w / 2 - cx * state.viewport.scale;
-    state.viewport.ty = h / 2 + cy * state.viewport.scale;
-    state.viewport.draw();
 }
 
 // ─── Entity hover tooltip ──────────────────────────────────────────────────
@@ -883,7 +901,7 @@ let hoverLastEvent = null;
 let hoverLastEntity = null;
 
 els.canvas.addEventListener('mousemove', (e) => {
-    if (state.measure.active || !state.viewport || !state.entityIndex) return;
+    if (!state.viewport || !state.entityIndex) return;
     hoverLastEvent = e;
     if (hoverPending) return;
     hoverPending = true;
@@ -979,11 +997,15 @@ async function reopenRecent(recent) {
         showScreen('canvas');
         resizeCanvasToWindow();
         state.viewport = renderDocument(els.canvas, doc);
+        state.originalBlocks = state.viewport.blocks;
+        state.filteredBlocks = null;
         attachViewportControls(els.canvas, state.viewport, () => state.viewport.draw());
         els.entityCount.textContent = `entities: ${doc.entities.length} · blocks: ${Object.keys(doc.blocks).length} · layers: ${doc.layers.length}`;
         updateSkippedChip(doc.skipped);
         renderLayersPanel(doc.layers);
         els.layersPanel.hidden = true;
+        state.lastFileName = recent.fileName;
+        showFileName(recent.fileName);
     } catch {
         dropRecent(recent.jobId);
         renderRecentUploads();
